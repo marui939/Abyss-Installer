@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Starward.PluginInjection.Installer</RootNamespace>
+    <AssemblyName>Starward.PluginInjection.Installer.Core</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Starward.PluginInjection\Starward.PluginInjection.csproj" />
+  </ItemGroup>
+
+</Project>

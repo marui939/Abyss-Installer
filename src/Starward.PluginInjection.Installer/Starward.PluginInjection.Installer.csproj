@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Starward.PluginInjection.Installer</RootNamespace>
+    <AssemblyName>深渊安装器</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\AbyssLauncher.ico</ApplicationIcon>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Version>1.2.2</Version>
+    <FileVersion>1.2.2.0</FileVersion>
+    <AssemblyVersion>1.2.2.0</AssemblyVersion>
+    <InformationalVersion>1.2.2</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>深渊安装器</Product>
+    <AssemblyTitle>深渊安装器</AssemblyTitle>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <DebugType>none</DebugType>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <PayloadPackageDir Condition="'$(PayloadPackageDir)' == ''">$(MSBuildProjectDirectory)\..\..\artifacts\StarwardPluginInjectionInstaller\package</PayloadPackageDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Starward.PluginInjection.Installer.Core\Starward.PluginInjection.Installer.Core.csproj" />
+    <ProjectReference Include="..\Starward.PluginInjection\Starward.PluginInjection.csproj" />
+    <EmbeddedResource Include="Assets\abyss-logo-black.png" LogicalName="AbyssLauncher.logo.png" />
+    <EmbeddedResource Include="Assets\starward-logo.png" LogicalName="AbyssLauncher.starward-logo.png" />
+    <EmbeddedResource Include="$(PayloadPackageDir)\manifest.json" LogicalName="Starward.PluginInjection.Installer.payload.manifest.json" />
+    <EmbeddedResource Include="$(PayloadPackageDir)\starward.expected.manifest.json" LogicalName="Starward.PluginInjection.Installer.starward.expected.manifest.json" />
+    <EmbeddedResource Include="..\..\installer\starward-0.19.6-official-baseline.json" LogicalName="Starward.PluginInjection.Installer.starward.official.manifest.json" />
+    <EmbeddedResource Include="$(PayloadPackageDir)\payload.zip" LogicalName="Starward.PluginInjection.Installer.payload.zip" />
+    <EmbeddedResource Include="$(PayloadPackageDir)\plugins.manifest.json" LogicalName="Starward.PluginInjection.Installer.plugins.manifest.json" />
+    <EmbeddedResource Include="$(PayloadPackageDir)\plugins.zip" LogicalName="Starward.PluginInjection.Installer.plugins.zip" />
+    <EmbeddedResource Include="$(PayloadPackageDir)\mihoyo.patch.bin" LogicalName="Starward.PluginInjection.Installer.mihoyo.patch.bin" />
+  </ItemGroup>
+
+</Project>
