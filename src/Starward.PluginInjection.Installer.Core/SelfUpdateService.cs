@@ -231,7 +231,7 @@ public static class SelfUpdateService
     public const string Repository = "marui939/Abyss-Installer";
     public const string ReleasesPage = "https://github.com/marui939/Abyss-Installer/releases";
     public const string ApiUrl = "https://api.github.com/repos/marui939/Abyss-Installer/releases?per_page=30";
-    public const string UpdateAssetName = "Abyss.exe";
+    public static string UpdateAssetName => SelfUpdateReleaseContract.CanonicalAssetName;
     private const int ProbeBytes = 256 * 1024;
 
     // Release metadata and digests must come from GitHub over TLS. Third-party mirrors are transport-only.
@@ -317,41 +317,48 @@ public static class SelfUpdateService
             string releaseUrl = release.TryGetProperty("html_url", out JsonElement html) ? html.GetString() ?? ReleasesPage : ReleasesPage;
             JsonElement? selected = null;
             int selectedPriority = int.MaxValue;
+            string selectedName = "";
+            Uri? selectedDownloadUri = null;
+            long selectedSize = 0;
+            string selectedSha = "";
             foreach (JsonElement asset in assets.EnumerateArray())
             {
                 string assetName = asset.TryGetProperty("name", out JsonElement assetNameElement) ? assetNameElement.GetString() ?? "" : "";
                 int priority = GetUpdateAssetPriority(assetName);
-                if (priority >= 0 && priority < selectedPriority)
+                if (priority < 0 || priority >= selectedPriority)
                 {
-                    selected = asset;
-                    selectedPriority = priority;
-                    if (priority == 0)
-                    {
-                        break;
-                    }
+                    continue;
+                }
+                string urlValue = asset.TryGetProperty("browser_download_url", out JsonElement url) ? url.GetString() ?? "" : "";
+                if (!Uri.TryCreate(urlValue, UriKind.Absolute, out Uri? downloadUri) || downloadUri.Scheme != Uri.UriSchemeHttps)
+                {
+                    continue;
+                }
+                long size = asset.TryGetProperty("size", out JsonElement sizeElement) && sizeElement.TryGetInt64(out long parsedSize) ? parsedSize : 0;
+                string digest = asset.TryGetProperty("digest", out JsonElement digestElement) ? digestElement.GetString() ?? "" : "";
+                string sha = digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ? digest[7..].ToLowerInvariant() : "";
+                if (size <= 16 * 1024 || sha.Length != 64 || !sha.All(Uri.IsHexDigit))
+                {
+                    continue;
+                }
+                selected = asset;
+                selectedPriority = priority;
+                selectedName = assetName;
+                selectedDownloadUri = downloadUri;
+                selectedSize = size;
+                selectedSha = sha;
+                if (priority == 0)
+                {
+                    break;
                 }
             }
             if (selected is null)
             {
                 continue;
             }
-            JsonElement chosen = selected.Value;
-            string nameValue = chosen.GetProperty("name").GetString() ?? "";
-            string urlValue = chosen.TryGetProperty("browser_download_url", out JsonElement url) ? url.GetString() ?? "" : "";
-            if (!Uri.TryCreate(urlValue, UriKind.Absolute, out Uri? downloadUri) || downloadUri.Scheme != Uri.UriSchemeHttps)
-            {
-                continue;
-            }
-            long size = chosen.TryGetProperty("size", out JsonElement sizeElement) && sizeElement.TryGetInt64(out long parsedSize) ? parsedSize : 0;
-            string digest = chosen.TryGetProperty("digest", out JsonElement digestElement) ? digestElement.GetString() ?? "" : "";
-            string sha = digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) ? digest[7..].ToLowerInvariant() : "";
-            if (size <= 16 * 1024 || sha.Length != 64 || !sha.All(Uri.IsHexDigit))
-            {
-                continue;
-            }
             if (best is null || version.CompareTo(bestVersion) > 0)
             {
-                best = new UpdateRelease(version.ToVersion(), version.ToNormalizedString(), tag, title, notes, releaseUrl, nameValue, downloadUri, size, sha)
+                best = new UpdateRelease(version.ToVersion(), version.ToNormalizedString(), tag, title, notes, releaseUrl, selectedName, selectedDownloadUri!, selectedSize, selectedSha)
                 {
                     IsPrerelease = isPrerelease,
                 };

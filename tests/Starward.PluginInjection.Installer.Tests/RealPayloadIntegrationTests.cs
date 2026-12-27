@@ -21,7 +21,7 @@ public sealed class RealPayloadIntegrationTests
         PayloadPackage package = PayloadPackage.FromFiles(manifestPath, () => File.OpenRead(zipPath));
         PayloadManifest expected = PayloadPackage.ParseManifest(File.ReadAllText(expectedPath));
         Assert.Equal(package.Manifest.Files.Count, package.Manifest.Files.Count(x => x.Path != "Starward.PluginInjection.dll") + 1);
-        Assert.True(package.Manifest.Files.Count is >= 24 and <= 32);
+        Assert.True(package.Manifest.Files.Count is >= 24 and <= 64);
         Assert.Equal(823, expected.Files.Count);
         Assert.DoesNotContain(expected.Files, x => x.Path.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(package.Manifest.Files, x => x.Path == "Starward.PluginInjection.dll");

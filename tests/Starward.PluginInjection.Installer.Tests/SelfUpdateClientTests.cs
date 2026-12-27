@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace Starward.PluginInjection.Installer.Tests;
 
@@ -241,7 +242,10 @@ public sealed class SelfUpdateClientTests
             if (uri.AbsolutePath.EndsWith("/releases/expanded_assets/v1.2.2", StringComparison.Ordinal))
             {
                 assetPageRequests++;
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(AssetRow("v1.2.2", assetName, Digest)) };
+                string rows = AssetRow("v1.2.2", "Abyss-Installer-1.2.2-win-x64.exe", Digest)
+                    + AssetRow("v1.2.2", "Abyss.zip", Digest)
+                    + AssetRow("v1.2.2", assetName, Digest);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(rows) };
             }
             throw new InvalidOperationException($"Unexpected URL: {uri}");
         });
@@ -268,11 +272,30 @@ public sealed class SelfUpdateClientTests
         Assert.True(cached.UsedFallback);
         Assert.Equal((1, 1, 1, 1, 1), (apiRequests, atomRequests, tagRequests, assetPageRequests, headRequests));
 
+        UpdateCheckResult atCachedVersion = await client.CheckForUpdateAsync(SelfUpdateService.ParseSemanticVersion("1.2.2")!);
+        Assert.Equal(UpdateCheckStatus.UpToDate, atCachedVersion.Status);
+        Assert.True(atCachedVersion.FromCache);
+        Assert.True(atCachedVersion.UsedFallback);
+        Assert.Null(atCachedVersion.Release);
+        UpdateCheckResult aboveCachedVersion = await client.CheckForUpdateAsync(SelfUpdateService.ParseSemanticVersion("1.2.3")!);
+        Assert.Equal(UpdateCheckStatus.UpToDate, aboveCachedVersion.Status);
+        Assert.Null(aboveCachedVersion.Release);
+        Assert.Equal((1, 1, 1, 1, 1), (apiRequests, atomRequests, tagRequests, assetPageRequests, headRequests));
+
         now += TimeSpan.FromHours(7);
         UpdateCheckResult revalidated = await client.CheckForUpdateAsync(current);
         Assert.Equal(UpdateCheckStatus.UpdateAvailable, revalidated.Status);
         Assert.Equal("1.2.2", revalidated.Release!.VersionText);
         Assert.Equal(2, atomRequests);
+        Assert.Equal(1, tagRequests);
+        Assert.Equal(1, headRequests);
+
+        now += TimeSpan.FromHours(7);
+        UpdateCheckResult notModifiedAtCachedVersion = await client.CheckForUpdateAsync(SelfUpdateService.ParseSemanticVersion("1.2.2")!);
+        Assert.Equal(UpdateCheckStatus.UpToDate, notModifiedAtCachedVersion.Status);
+        Assert.True(notModifiedAtCachedVersion.FromCache);
+        Assert.Null(notModifiedAtCachedVersion.Release);
+        Assert.Equal(3, atomRequests);
         Assert.Equal(1, tagRequests);
         Assert.Equal(1, headRequests);
     }
@@ -485,6 +508,465 @@ public sealed class SelfUpdateClientTests
         Assert.Null(final.SkippedVersion);
         Assert.Null(final.LastFeedJson);
         Assert.Null(final.NextCheckAt);
+    }
+
+    [Fact]
+    public async Task Website_cache_from_another_channel_is_rejected_and_refetched()
+    {
+        using var temp = new TempDirectory();
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        int atomRequests = 0;
+        var atomConditionals = new List<string>();
+        const string tag = "v1.3.0-beta.1";
+        using var handler = new ScriptedHandler(request =>
+        {
+            Uri uri = request.RequestUri!;
+            if (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+            if (request.Method == HttpMethod.Head)
+            {
+                var head = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                head.Content.Headers.ContentLength = 19_000_000;
+                return head;
+            }
+            if (uri.AbsolutePath.Equals("/marui939/Abyss-Installer/releases.atom", StringComparison.Ordinal))
+            {
+                atomRequests++;
+                atomConditionals.Add(request.Headers.IfNoneMatch.ToString());
+                var atom = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Atom(tag, "<p>预览构建</p>"), Encoding.UTF8, "application/atom+xml") };
+                atom.Headers.ETag = new EntityTagHeaderValue("\"preview-atom\"");
+                return atom;
+            }
+            if (uri.AbsolutePath.EndsWith($"/releases/tag/{tag}", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"<html>/marui939/Abyss-Installer/releases/expanded_assets/{tag}<span class=\"Label Label--warning Label--large\">Pre-release</span></html>") };
+            }
+            if (uri.AbsolutePath.EndsWith($"/releases/expanded_assets/{tag}", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(AssetRow(tag, "Abyss.exe", Digest)) };
+            }
+            throw new InvalidOperationException($"Unexpected URL: {uri}");
+        });
+        string statePath = temp.Combine("shared-state.json");
+        SelfUpdateVersion current = SelfUpdateService.ParseSemanticVersion("1.2.0")!;
+        using (var preview = new SelfUpdateClient(new SelfUpdateOptions { StateFilePath = statePath, UtcNow = () => now, Channel = SelfUpdateChannel.Preview }, handler))
+        {
+            UpdateCheckResult previewResult = await preview.CheckForUpdateAsync(current);
+            Assert.Equal(UpdateCheckStatus.UpdateAvailable, previewResult.Status);
+            Assert.True(previewResult.Release!.IsPrerelease);
+            Assert.Equal("Preview", new SelfUpdateStateStore(statePath).Load().CachedWebsiteRelease!.Channel);
+        }
+
+        using (var stable = new SelfUpdateClient(new SelfUpdateOptions { StateFilePath = statePath, UtcNow = () => now, Channel = SelfUpdateChannel.Stable }, handler))
+        {
+            UpdateCheckResult stableResult = await stable.CheckForUpdateAsync(current);
+            Assert.Equal(UpdateCheckStatus.UpToDate, stableResult.Status);
+            Assert.True(stableResult.UsedFallback);
+            Assert.False(stableResult.FromCache);
+            Assert.Null(stableResult.Release);
+        }
+        Assert.Equal(2, atomRequests);
+        Assert.All(atomConditionals, value => Assert.DoesNotContain("preview-atom", value, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Legacy_website_cache_without_channel_is_revalidated_instead_of_trusted()
+    {
+        using var temp = new TempDirectory();
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        string statePath = temp.Combine("legacy-state.json");
+        new SelfUpdateStateStore(statePath).Save(new SelfUpdateState
+        {
+            CacheSource = "website",
+            NextCheckAt = now.AddHours(6),
+            CachedWebsiteRelease = new SelfUpdateCachedRelease
+            {
+                VersionText = "1.2.2",
+                TagName = "v1.2.2",
+                Title = "旧缓存",
+                ReleaseUrl = "https://github.com/marui939/Abyss-Installer/releases/tag/v1.2.2",
+                AssetName = "Abyss.exe",
+                DownloadUrl = "https://github.com/marui939/Abyss-Installer/releases/download/v1.2.2/Abyss.exe",
+                AssetSize = 18_000_000,
+                Sha256 = Digest,
+            },
+        });
+        int requests = 0;
+        using var handler = new ScriptedHandler(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Feed("v1.2.3", false), Encoding.UTF8, "application/json") };
+        });
+        using var client = new SelfUpdateClient(new SelfUpdateOptions { StateFilePath = statePath, UtcNow = () => now }, handler);
+        UpdateCheckResult result = await client.CheckForUpdateAsync(SelfUpdateService.ParseSemanticVersion("1.2.2")!);
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
+        Assert.Equal("1.2.3", result.Release!.VersionText);
+        Assert.False(result.FromCache);
+        Assert.Equal(1, requests);
+    }
+
+    [Fact]
+    public async Task Persistence_failure_is_reported_without_hiding_the_update_result()
+    {
+        using var temp = new TempDirectory();
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        string statePath = temp.Combine("state-is-a-directory");
+        Directory.CreateDirectory(statePath);
+        using var handler = new ScriptedHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Feed("v1.2.2", false), Encoding.UTF8, "application/json") });
+        using var client = new SelfUpdateClient(new SelfUpdateOptions { StateFilePath = statePath, UtcNow = () => now }, handler);
+        UpdateCheckResult result = await client.CheckForUpdateAsync(SelfUpdateService.ParseSemanticVersion("1.2.0")!);
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
+        Assert.Equal("1.2.2", result.Release!.VersionText);
+        Assert.False(result.StatePersisted);
+        Assert.False(client.SkipVersion(result.Release));
+        Assert.False(client.SetPreviewChannel(true));
+        Assert.False(new SelfUpdateStateStore(statePath).Save(new SelfUpdateState()));
+        Assert.Equal(0, new SelfUpdateStateStore(statePath).Load().Revision);
+        Assert.Empty(Directory.EnumerateFiles(temp.Path));
+    }
+
+    [Fact]
+    public async Task Concurrent_state_mutations_keep_every_revision_and_field()
+    {
+        using var temp = new TempDirectory();
+        string statePath = temp.Combine("state.json");
+        var stores = Enumerable.Range(0, 8).Select(_ => new SelfUpdateStateStore(statePath)).ToArray();
+        await Task.WhenAll(Enumerable.Range(0, 40).Select(i => Task.Run(() =>
+        {
+            SelfUpdateStateUpdateResult outcome = stores[i % stores.Length].TryMutate(state =>
+            {
+                state.ConsecutiveFailures++;
+                state.LastFailureMessage = "writer-" + i;
+                return state.ConsecutiveFailures;
+            }, out _);
+            Assert.Equal(SelfUpdateStateUpdateResult.Committed, outcome);
+        })));
+        SelfUpdateState final = new SelfUpdateStateStore(statePath).Load();
+        Assert.Equal(40, final.Revision);
+        Assert.Equal(40, final.ConsecutiveFailures);
+        Assert.StartsWith("writer-", final.LastFailureMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Cross_process_lock_blocks_state_mutation_until_the_other_process_releases_it()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var temp = new TempDirectory();
+        string statePath = temp.Combine("state.json");
+        string fullPath = Path.GetFullPath(statePath);
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(fullPath.ToUpperInvariant()));
+        string mutexName = "Local\\AbyssInstallerUpdateState_" + Convert.ToHexString(hash, 0, 16);
+        var start = new ProcessStartInfo
+        {
+            FileName = "pwsh",
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        start.ArgumentList.Add("-NoProfile");
+        start.ArgumentList.Add("-NonInteractive");
+        start.ArgumentList.Add("-Command");
+        start.ArgumentList.Add($"$ErrorActionPreference='Stop'; $m=[System.Threading.Mutex]::new($false,'{mutexName}'); if(-not $m.WaitOne(5000)){{exit 2}}; [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [Console]::In.ReadLine()|Out-Null; $m.ReleaseMutex(); $m.Dispose()");
+        Process? holder;
+        try
+        {
+            holder = Process.Start(start);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return;
+        }
+        Assert.NotNull(holder);
+        using (holder)
+        {
+            Assert.Equal("LOCKED", await holder!.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+            var store = new SelfUpdateStateStore(statePath);
+            SelfUpdateStateUpdateResult blocked = store.TryMutate(state => state.ConsecutiveFailures = 1, out _);
+            Assert.Equal(SelfUpdateStateUpdateResult.PersistFailed, blocked);
+            Assert.False(File.Exists(statePath));
+
+            await holder.StandardInput.WriteLineAsync();
+            await holder.StandardInput.FlushAsync();
+            using var exitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await holder.WaitForExitAsync(exitTimeout.Token);
+            Assert.Equal(0, holder.ExitCode);
+        }
+
+        var releasedStore = new SelfUpdateStateStore(statePath);
+        SelfUpdateStateUpdateResult committed = releasedStore.TryMutate(state => state.ConsecutiveFailures = 1, out _);
+        Assert.Equal(SelfUpdateStateUpdateResult.Committed, committed);
+        Assert.Equal(1, releasedStore.Load().ConsecutiveFailures);
+    }
+
+    [Fact]
+    public async Task Website_fallback_clears_api_cache_generation_and_does_not_replay_old_feed()
+    {
+        using var temp = new TempDirectory();
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        int apiRequests = 0;
+        int headRequests = 0;
+        string? conditionalApi = null;
+        const string tag = "v1.2.2";
+        using var handler = new ScriptedHandler(request =>
+        {
+            Uri uri = request.RequestUri!;
+            if (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                apiRequests++;
+                conditionalApi = request.Headers.IfNoneMatch.ToString();
+                if (apiRequests == 1)
+                {
+                    var ok = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Feed("v1.2.1", false), Encoding.UTF8, "application/json") };
+                    ok.Headers.ETag = new EntityTagHeaderValue("\"api-generation-1\"");
+                    return ok;
+                }
+                if (apiRequests == 2)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Forbidden);
+                }
+                if (conditionalApi.Contains("api-generation-1", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("旧 API ETag 在 website 回退后仍被发送。");
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Feed("v1.2.3", false), Encoding.UTF8, "application/json") };
+            }
+            if (request.Method == HttpMethod.Head)
+            {
+                headRequests++;
+                var head = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                head.Content.Headers.ContentLength = 19_000_000;
+                return head;
+            }
+            if (uri.AbsolutePath.Equals("/marui939/Abyss-Installer/releases.atom", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Atom(tag, "<p>网页回退发现新版</p>"), Encoding.UTF8, "application/atom+xml") };
+            }
+            if (uri.AbsolutePath.EndsWith($"/releases/tag/{tag}", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"<html>/marui939/Abyss-Installer/releases/expanded_assets/{tag}</html>") };
+            }
+            if (uri.AbsolutePath.EndsWith($"/releases/expanded_assets/{tag}", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(AssetRow(tag, "Abyss.exe", Digest)) };
+            }
+            throw new InvalidOperationException($"Unexpected URL: {uri}");
+        });
+        string statePath = temp.Combine("state.json");
+        using var client = new SelfUpdateClient(new SelfUpdateOptions { StateFilePath = statePath, UtcNow = () => now }, handler);
+        SelfUpdateVersion current = SelfUpdateService.ParseSemanticVersion("1.2.0")!;
+        UpdateCheckResult first = await client.CheckForUpdateAsync(current);
+        Assert.Equal("1.2.1", first.Release!.VersionText);
+        Assert.NotNull(new SelfUpdateStateStore(statePath).Load().ETag);
+
+        now += TimeSpan.FromHours(7);
+        UpdateCheckResult fallback = await client.CheckForUpdateAsync(current);
+        Assert.Equal("1.2.2", fallback.Release!.VersionText);
+        Assert.True(fallback.UsedFallback);
+        SelfUpdateState websiteState = new SelfUpdateStateStore(statePath).Load();
+        Assert.Equal("website", websiteState.CacheSource);
+        Assert.Null(websiteState.ETag);
+        Assert.Null(websiteState.LastFeedJson);
+        Assert.Equal("1.2.2", websiteState.CachedWebsiteRelease!.VersionText);
+
+        now += TimeSpan.FromHours(7);
+        UpdateCheckResult third = await client.CheckForUpdateAsync(current);
+        Assert.Equal("1.2.3", third.Release!.VersionText);
+        Assert.False(third.UsedFallback);
+        Assert.Equal(3, apiRequests);
+        Assert.Equal(string.Empty, conditionalApi);
+        Assert.Equal(1, headRequests);
+    }
+
+    [Fact]
+    public async Task Website_cache_never_accepts_api_304_even_when_legacy_state_contains_api_fields()
+    {
+        using var temp = new TempDirectory();
+        DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        string statePath = temp.Combine("legacy-mixed-state.json");
+        new SelfUpdateStateStore(statePath).Save(new SelfUpdateState
+        {
+            CacheSource = "website",
+            ETag = "\"stale-api-etag\"",
+            LastFeedJson = Feed("v1.2.1", false),
+            FallbackETag = "\"website-etag\"",
+            NextCheckAt = now.AddMinutes(-1),
+            CachedWebsiteRelease = new SelfUpdateCachedRelease
+            {
+                VersionText = "1.2.2",
+                TagName = "v1.2.2",
+                Title = "网页缓存",
+                ReleaseUrl = "https://github.com/marui939/Abyss-Installer/releases/tag/v1.2.2",
+                AssetName = "Abyss.exe",
+                DownloadUrl = "https://github.com/marui939/Abyss-Installer/releases/download/v1.2.2/Abyss.exe",
+                AssetSize = 18_000_000,
+                Sha256 = Digest,
+                Channel = "Stable",
+            },
+        });
+        int apiRequests = 0;
+        int atomRequests = 0;
+        using var handler = new ScriptedHandler(request =>
+        {
+            Uri uri = request.RequestUri!;
+            if (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                apiRequests++;
+                return new HttpResponseMessage(HttpStatusCode.NotModified);
+            }
+            if (uri.AbsolutePath.Equals("/marui939/Abyss-Installer/releases.atom", StringComparison.Ordinal))
+            {
+                atomRequests++;
+                Assert.Contains("website-etag", request.Headers.IfNoneMatch.ToString(), StringComparison.Ordinal);
+                return new HttpResponseMessage(HttpStatusCode.NotModified);
+            }
+            throw new InvalidOperationException($"Unexpected URL: {uri}");
+        });
+        using var client = new SelfUpdateClient(new SelfUpdateOptions { StateFilePath = statePath, UtcNow = () => now }, handler);
+        UpdateCheckResult result = await client.CheckForUpdateAsync(SelfUpdateService.ParseSemanticVersion("1.2.0")!);
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
+        Assert.Equal("1.2.2", result.Release!.VersionText);
+        Assert.True(result.FromCache);
+        Assert.True(result.UsedFallback);
+        Assert.Equal((1, 1), (apiRequests, atomRequests));
+        SelfUpdateState final = new SelfUpdateStateStore(statePath).Load();
+        Assert.Equal("website", final.CacheSource);
+        Assert.Null(final.ETag);
+        Assert.Null(final.LastFeedJson);
+    }
+
+    [Fact]
+    public async Task Cross_process_lock_timeout_reports_revision_change_and_never_simulates_a_commit()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var temp = new TempDirectory();
+        string statePath = temp.Combine("state.json");
+        string fullPath = Path.GetFullPath(statePath);
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(fullPath.ToUpperInvariant()));
+        string mutexName = "Local\\AbyssInstallerUpdateState_" + Convert.ToHexString(hash, 0, 16);
+        var store = new SelfUpdateStateStore(statePath);
+        Assert.True(store.Save(new SelfUpdateState()));
+        long initialRevision = store.Load().Revision;
+        var start = new ProcessStartInfo
+        {
+            FileName = "pwsh",
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        start.ArgumentList.Add("-NoProfile");
+        start.ArgumentList.Add("-NonInteractive");
+        start.ArgumentList.Add("-Command");
+        start.ArgumentList.Add($"$ErrorActionPreference='Stop'; $m=[System.Threading.Mutex]::new($false,'{mutexName}'); if(-not $m.WaitOne(5000)){{exit 2}}; [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [Console]::In.ReadLine()|Out-Null; $m.ReleaseMutex(); $m.Dispose()");
+        Process? holder;
+        try
+        {
+            holder = Process.Start(start);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return;
+        }
+        Assert.NotNull(holder);
+        try
+        {
+            Assert.Equal("LOCKED", await holder!.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+            File.WriteAllText(statePath, JsonSerializer.Serialize(new SelfUpdateState { Revision = initialRevision + 4, ConsecutiveFailures = 7, LastFailureMessage = "other-process" }));
+            int staleMutations = 0;
+            SelfUpdateStateUpdateResult changed = store.TryUpdate(initialRevision, state =>
+            {
+                staleMutations++;
+                state.LastFailureMessage = "stale";
+            }, out SelfUpdateState committedChanged);
+            Assert.Equal(SelfUpdateStateUpdateResult.RevisionChanged, changed);
+            Assert.Equal(0, staleMutations);
+            Assert.Equal(initialRevision + 4, committedChanged.Revision);
+            Assert.Equal("other-process", committedChanged.LastFailureMessage);
+            Assert.Equal(initialRevision + 4, JsonSerializer.Deserialize<SelfUpdateState>(File.ReadAllText(statePath))!.Revision);
+
+            File.WriteAllText(statePath, JsonSerializer.Serialize(new SelfUpdateState { Revision = initialRevision, ConsecutiveFailures = 2 }));
+            int uncommittedMutations = 0;
+            SelfUpdateStateUpdateResult timedOut = store.TryUpdate(initialRevision, state =>
+            {
+                uncommittedMutations++;
+                state.ConsecutiveFailures = 99;
+            }, out SelfUpdateState committedTimedOut);
+            Assert.Equal(SelfUpdateStateUpdateResult.PersistFailed, timedOut);
+            Assert.Equal(0, uncommittedMutations);
+            Assert.Equal(initialRevision, committedTimedOut.Revision);
+            Assert.Equal(2, committedTimedOut.ConsecutiveFailures);
+            Assert.Equal(2, JsonSerializer.Deserialize<SelfUpdateState>(File.ReadAllText(statePath))!.ConsecutiveFailures);
+        }
+        finally
+        {
+            if (!holder.HasExited)
+            {
+                await holder.StandardInput.WriteLineAsync();
+                await holder.StandardInput.FlushAsync();
+                using var exitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                try { await holder.WaitForExitAsync(exitTimeout.Token); } catch (OperationCanceledException) { holder.Kill(entireProcessTree: true); }
+            }
+            holder.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Website_fallback_uses_valid_legacy_alias_when_canonical_asset_is_invalid()
+    {
+        using var temp = new TempDirectory();
+        const string tag = "v1.3.0";
+        const string legacyName = "Abyss-Installer-1.3.0-win-x64.exe";
+        int headRequests = 0;
+        using var handler = new ScriptedHandler(request =>
+        {
+            Uri uri = request.RequestUri!;
+            if (uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+            if (request.Method == HttpMethod.Head)
+            {
+                headRequests++;
+                var head = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                head.Content.Headers.ContentLength = uri.AbsolutePath.EndsWith("/Abyss.exe", StringComparison.Ordinal) ? 1024 : 19_000_000;
+                return head;
+            }
+            if (uri.AbsolutePath.Equals("/marui939/Abyss-Installer/releases.atom", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Atom(tag, "<p>新版</p>"), Encoding.UTF8, "application/atom+xml") };
+            }
+            if (uri.AbsolutePath.EndsWith($"/releases/tag/{tag}", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"<html>/marui939/Abyss-Installer/releases/expanded_assets/{tag}</html>") };
+            }
+            if (uri.AbsolutePath.EndsWith($"/releases/expanded_assets/{tag}", StringComparison.Ordinal))
+            {
+                string rows = AssetRow(tag, "Abyss.exe", Digest) + AssetRow(tag, legacyName, Digest);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(rows) };
+            }
+            throw new InvalidOperationException($"Unexpected URL: {uri}");
+        });
+        string statePath = temp.Combine("state.json");
+        using var client = new SelfUpdateClient(new SelfUpdateOptions { StateFilePath = statePath }, handler);
+        UpdateCheckResult result = await client.CheckForUpdateAsync(SelfUpdateService.ParseSemanticVersion("1.2.2")!);
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
+        Assert.True(result.UsedFallback);
+        Assert.Equal(legacyName, result.Release!.AssetName);
+        Assert.Equal(19_000_000, result.Release.AssetSize);
+        Assert.Equal(Digest, result.Release.Sha256);
+        Assert.Equal(2, headRequests);
+        Assert.Equal(legacyName, new SelfUpdateStateStore(statePath).Load().CachedWebsiteRelease!.AssetName);
     }
 
     private static byte[] MakePayload(int length)

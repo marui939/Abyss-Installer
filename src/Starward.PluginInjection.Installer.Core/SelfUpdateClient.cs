@@ -15,7 +15,7 @@ public enum UpdateCheckStatus
     Superseded,
 }
 
-public sealed record UpdateCheckResult(UpdateCheckStatus Status, UpdateRelease? Release, string Message, bool FromCache = false, bool UsedFallback = false);
+public sealed record UpdateCheckResult(UpdateCheckStatus Status, UpdateRelease? Release, string Message, bool FromCache = false, bool UsedFallback = false, bool StatePersisted = true);
 
 public sealed class SelfUpdateCachedRelease
 {
@@ -38,6 +38,8 @@ public sealed class SelfUpdateCachedRelease
     public string Sha256 { get; set; } = "";
 
     public bool IsPrerelease { get; set; }
+
+    public string Channel { get; set; } = "";
 }
 
 public sealed class SelfUpdateState
@@ -75,13 +77,17 @@ public enum SelfUpdateStateUpdateResult
 public sealed class SelfUpdateStateStore
 {
     private static readonly ConcurrentDictionary<string, object> PathLocks = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan CrossProcessLockTimeout = TimeSpan.FromSeconds(2);
 
     private readonly object _sync;
+    private readonly string _mutexName;
 
     public SelfUpdateStateStore(string? path = null)
     {
         Path = System.IO.Path.GetFullPath(path ?? DefaultPath);
         _sync = PathLocks.GetOrAdd(Path, _ => new object());
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.ToUpperInvariant()));
+        _mutexName = "Local\\AbyssInstallerUpdateState_" + Convert.ToHexString(hash, 0, 16);
     }
 
     public string Path { get; }
@@ -92,28 +98,45 @@ public sealed class SelfUpdateStateStore
     {
         lock (_sync)
         {
+            using MutexLease? lease = TryAcquireCrossProcessLock();
             return LoadCore();
         }
     }
 
-    public void Save(SelfUpdateState state)
+    public bool Save(SelfUpdateState state)
     {
         lock (_sync)
         {
+            using MutexLease? lease = TryAcquireCrossProcessLock();
+            if (lease is null)
+            {
+                return false;
+            }
             state.Revision++;
-            PersistCore(state);
+            return PersistCore(state);
         }
     }
 
     public T Update<T>(Func<SelfUpdateState, T> action)
     {
+        TryMutate(action, out T result);
+        return result;
+    }
+
+    public SelfUpdateStateUpdateResult TryMutate<T>(Func<SelfUpdateState, T> action, out T result)
+    {
         lock (_sync)
         {
+            using MutexLease? lease = TryAcquireCrossProcessLock();
+            if (lease is null)
+            {
+                result = default!;
+                return SelfUpdateStateUpdateResult.PersistFailed;
+            }
             SelfUpdateState state = LoadCore();
-            T result = action(state);
+            result = action(state);
             state.Revision++;
-            PersistCore(state);
-            return result;
+            return PersistCore(state) ? SelfUpdateStateUpdateResult.Committed : SelfUpdateStateUpdateResult.PersistFailed;
         }
     }
 
@@ -121,6 +144,15 @@ public sealed class SelfUpdateStateStore
     {
         lock (_sync)
         {
+            using MutexLease? lease = TryAcquireCrossProcessLock();
+            if (lease is null)
+            {
+                SelfUpdateState fallbackState = LoadCore();
+                committed = fallbackState;
+                return fallbackState.Revision != expectedRevision
+                    ? SelfUpdateStateUpdateResult.RevisionChanged
+                    : SelfUpdateStateUpdateResult.PersistFailed;
+            }
             SelfUpdateState state = LoadCore();
             if (state.Revision != expectedRevision)
             {
@@ -131,6 +163,62 @@ public sealed class SelfUpdateStateStore
             state.Revision = expectedRevision + 1;
             committed = state;
             return PersistCore(state) ? SelfUpdateStateUpdateResult.Committed : SelfUpdateStateUpdateResult.PersistFailed;
+        }
+    }
+
+    private MutexLease? TryAcquireCrossProcessLock()
+    {
+        Mutex? mutex = null;
+        try
+        {
+            mutex = new Mutex(initiallyOwned: false, _mutexName);
+            bool acquired;
+            try
+            {
+                acquired = mutex.WaitOne(CrossProcessLockTimeout);
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            if (!acquired)
+            {
+                mutex.Dispose();
+                return null;
+            }
+            return new MutexLease(mutex);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException)
+        {
+            mutex?.Dispose();
+            return null;
+        }
+    }
+
+    private sealed class MutexLease : IDisposable
+    {
+        private Mutex? _mutex;
+
+        public MutexLease(Mutex mutex)
+        {
+            _mutex = mutex;
+        }
+
+        public void Dispose()
+        {
+            Mutex? mutex = Interlocked.Exchange(ref _mutex, null);
+            if (mutex is null)
+            {
+                return;
+            }
+            try
+            {
+                mutex.ReleaseMutex();
+            }
+            finally
+            {
+                mutex.Dispose();
+            }
         }
     }
 
@@ -245,15 +333,14 @@ public sealed class SelfUpdateClient : IDisposable
             if (string.Equals(state.CacheSource, "website", StringComparison.Ordinal))
             {
                 UpdateRelease? cachedWebsite = ToUpdateRelease(state.CachedWebsiteRelease);
-                if (cachedWebsite is not null)
+                if (cachedWebsite is not null && IsCachedWebsiteForCurrentChannel(state.CachedWebsiteRelease, cachedWebsite))
                 {
-                    return EvaluateRelease(cachedWebsite, state, fromCache: true, usedFallback: true);
+                    return EvaluateRelease(cachedWebsite, currentVersion, state, fromCache: true, usedFallback: true);
                 }
-                return new UpdateCheckResult(UpdateCheckStatus.UpToDate, null, "已是最新版本。", FromCache: true, UsedFallback: true);
             }
-            if (!string.IsNullOrWhiteSpace(state.LastFeedJson))
+            else if (!string.IsNullOrWhiteSpace(state.LastFeedJson))
             {
-                return EvaluateFeed(state.LastFeedJson!, currentVersion, state, fromCache: true);
+                return EvaluateFeed(state.LastFeedJson!, currentVersion, state, fromCache: true, statePersisted: true);
             }
         }
         using var request = new HttpRequestMessage(HttpMethod.Get, _options.FeedUri);
@@ -268,21 +355,25 @@ public sealed class SelfUpdateClient : IDisposable
             using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeout.Token).ConfigureAwait(false);
             if (response.StatusCode == HttpStatusCode.NotModified)
             {
-                if (string.IsNullOrWhiteSpace(state.LastFeedJson))
+                bool hasApiCache = (string.Equals(state.CacheSource, "api", StringComparison.Ordinal) || state.CacheSource is null)
+                    && !string.IsNullOrWhiteSpace(state.LastFeedJson);
+                if (!hasApiCache)
                 {
-                    return await CheckWebsiteFallbackAsync(currentVersion, state, now, revision, "HTTP 304 但缺少缓存元数据", cancellationToken).ConfigureAwait(false);
+                    return await CheckWebsiteFallbackAsync(currentVersion, state, now, revision, "HTTP 304 但缺少当前 API 缓存元数据", cancellationToken).ConfigureAwait(false);
                 }
+                string apiFeedJson = state.LastFeedJson!;
                 state.CacheSource = "api";
                 state.CachedWebsiteRelease = null;
                 state.FallbackETag = null;
                 state.ConsecutiveFailures = 0;
                 state.NextCheckAt = now + _options.CacheTtl;
                 state.LastFailureMessage = null;
-                if (!TryCommitCheckState(state, revision, out SelfUpdateState committedNotModified))
+                SelfUpdateStateUpdateResult api304Commit = TryCommitCheckState(state, revision, out _);
+                if (api304Commit == SelfUpdateStateUpdateResult.RevisionChanged)
                 {
                     return SupersededResult();
                 }
-                return EvaluateFeed(committedNotModified.LastFeedJson!, currentVersion, committedNotModified, fromCache: false);
+                return EvaluateFeed(apiFeedJson, currentVersion, state, fromCache: false, statePersisted: api304Commit == SelfUpdateStateUpdateResult.Committed);
             }
             if (!response.IsSuccessStatusCode)
             {
@@ -302,11 +393,13 @@ public sealed class SelfUpdateClient : IDisposable
             state.ConsecutiveFailures = 0;
             state.NextCheckAt = now + _options.CacheTtl;
             state.LastFailureMessage = null;
-            if (!TryCommitCheckState(state, revision, out SelfUpdateState committedApi))
+            SelfUpdateStateUpdateResult api200Commit = TryCommitCheckState(state, revision, out SelfUpdateState committedApi);
+            if (api200Commit == SelfUpdateStateUpdateResult.RevisionChanged)
             {
                 return SupersededResult();
             }
-            return EvaluateFeed(text, currentVersion, committedApi, fromCache: false);
+            SelfUpdateState effectiveApiState = api200Commit == SelfUpdateStateUpdateResult.Committed ? committedApi : state;
+            return EvaluateFeed(text, currentVersion, effectiveApiState, fromCache: false, statePersisted: api200Commit == SelfUpdateStateUpdateResult.Committed);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -333,7 +426,12 @@ public sealed class SelfUpdateClient : IDisposable
         CancellationToken fallbackToken = fallbackTimeout.Token;
         try
         {
-            string? conditionalEtag = string.Equals(state.CacheSource, "website", StringComparison.Ordinal) ? state.FallbackETag : null;
+            UpdateRelease? cachedWebsite = ToUpdateRelease(state.CachedWebsiteRelease);
+            string? conditionalEtag = string.Equals(state.CacheSource, "website", StringComparison.Ordinal)
+                && cachedWebsite is not null
+                && IsCachedWebsiteForCurrentChannel(state.CachedWebsiteRelease, cachedWebsite)
+                ? state.FallbackETag
+                : null;
             using var atomRequest = CreateWebsiteRequest(HttpMethod.Get, WebsiteAtomUri);
             if (!string.IsNullOrWhiteSpace(conditionalEtag))
             {
@@ -346,14 +444,17 @@ public sealed class SelfUpdateClient : IDisposable
                 state.NextCheckAt = now + _options.CacheTtl;
                 state.CacheSource = "website";
                 state.LastFailureMessage = null;
-                if (!TryCommitCheckState(state, revision, out SelfUpdateState committed))
+                state.ETag = null;
+                state.LastFeedJson = null;
+                SelfUpdateStateUpdateResult commit = TryCommitCheckState(state, revision, out _);
+                if (commit == SelfUpdateStateUpdateResult.RevisionChanged)
                 {
                     return SupersededResult();
                 }
-                UpdateRelease? cached = ToUpdateRelease(committed.CachedWebsiteRelease);
+                UpdateRelease? cached = ToUpdateRelease(state.CachedWebsiteRelease);
                 return cached is null
-                    ? new UpdateCheckResult(UpdateCheckStatus.UpToDate, null, "已是最新版本。", FromCache: true, UsedFallback: true)
-                    : EvaluateRelease(cached, committed, fromCache: true, usedFallback: true);
+                    ? new UpdateCheckResult(UpdateCheckStatus.UpToDate, null, "已是最新版本。", FromCache: true, UsedFallback: true, StatePersisted: commit == SelfUpdateStateUpdateResult.Committed)
+                    : EvaluateRelease(cached, currentVersion, state, fromCache: true, usedFallback: true, statePersisted: commit == SelfUpdateStateUpdateResult.Committed);
             }
             if (!atomResponse.IsSuccessStatusCode)
             {
@@ -377,48 +478,68 @@ public sealed class SelfUpdateClient : IDisposable
                 bool isPrerelease = kind == ReleasePageKind.Prerelease || candidate.Version.Prerelease is not null;
                 string assetsHtml = await GetWebsiteTextAsync(new Uri(WebsiteReleasesUri, $"expanded_assets/{Uri.EscapeDataString(tag)}"), fallbackToken).ConfigureAwait(false);
                 IReadOnlyList<WebsiteAsset> websiteAssets = SelfUpdateWebsiteMetadata.ParseExpandedAssets(assetsHtml, tag);
-                WebsiteAsset? asset = websiteAssets
+                var candidateAssets = websiteAssets
                     .Select(x => (Asset: x, Priority: SelfUpdateService.GetUpdateAssetPriority(x.Name)))
                     .Where(x => x.Priority >= 0)
                     .OrderBy(x => x.Priority)
-                    .Select(x => x.Asset)
-                    .FirstOrDefault();
-                if (asset is null)
+                    .ToList();
+                Exception? lastAssetError = null;
+                foreach (var candidateAsset in candidateAssets)
                 {
-                    continue;
+                    WebsiteAsset asset = candidateAsset.Asset;
+                    long assetSize;
+                    try
+                    {
+                        assetSize = await ResolveOfficialAssetSizeAsync(asset.DownloadUrl, fallbackToken).ConfigureAwait(false);
+                        if (assetSize <= 16 * 1024)
+                        {
+                            throw new InvalidDataException($"官方发布资产大小无效：{asset.Name}");
+                        }
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or TimeoutException)
+                    {
+                        lastAssetError = ex;
+                        continue;
+                    }
+                    var release = new UpdateRelease(candidate.Version.ToVersion(), candidate.Version.ToNormalizedString(), tag, candidate.Title, candidate.Notes, candidate.ReleaseUrl.AbsoluteUri, asset.Name, asset.DownloadUrl, assetSize, asset.Sha256)
+                    {
+                        IsPrerelease = isPrerelease,
+                    };
+                    state.FallbackETag = atomResponse.Headers.ETag?.ToString();
+                    state.CacheSource = "website";
+                    state.CachedWebsiteRelease = ToCachedRelease(release, _options.Channel);
+                    state.ETag = null;
+                    state.LastFeedJson = null;
+                    state.ConsecutiveFailures = 0;
+                    state.NextCheckAt = now + _options.CacheTtl;
+                    state.LastFailureMessage = null;
+                    SelfUpdateStateUpdateResult commit = TryCommitCheckState(state, revision, out SelfUpdateState committed);
+                    if (commit == SelfUpdateStateUpdateResult.RevisionChanged)
+                    {
+                        return SupersededResult();
+                    }
+                    SelfUpdateState effectiveWebsiteState = commit == SelfUpdateStateUpdateResult.Committed ? committed : state;
+                    return EvaluateRelease(release, currentVersion, effectiveWebsiteState, fromCache: false, usedFallback: true, statePersisted: commit == SelfUpdateStateUpdateResult.Committed);
                 }
-                long assetSize = await ResolveOfficialAssetSizeAsync(asset.DownloadUrl, fallbackToken).ConfigureAwait(false);
-                if (assetSize <= 16 * 1024)
+                if (lastAssetError is not null)
                 {
-                    throw new InvalidDataException("官方发布资产大小无效。");
+                    throw lastAssetError;
                 }
-                var release = new UpdateRelease(candidate.Version.ToVersion(), candidate.Version.ToNormalizedString(), tag, candidate.Title, candidate.Notes, candidate.ReleaseUrl.AbsoluteUri, asset.Name, asset.DownloadUrl, assetSize, asset.Sha256)
-                {
-                    IsPrerelease = isPrerelease,
-                };
-                state.FallbackETag = atomResponse.Headers.ETag?.ToString();
-                state.CacheSource = "website";
-                state.CachedWebsiteRelease = ToCachedRelease(release);
-                state.ConsecutiveFailures = 0;
-                state.NextCheckAt = now + _options.CacheTtl;
-                state.LastFailureMessage = null;
-                if (!TryCommitCheckState(state, revision, out SelfUpdateState committed))
-                {
-                    return SupersededResult();
-                }
-                return EvaluateRelease(release, committed, fromCache: false, usedFallback: true);
             }
             state.FallbackETag = atomResponse.Headers.ETag?.ToString();
             state.CacheSource = "website";
             state.CachedWebsiteRelease = null;
+            state.ETag = null;
+            state.LastFeedJson = null;
             state.ConsecutiveFailures = 0;
             state.NextCheckAt = now + _options.CacheTtl;
             state.LastFailureMessage = null;
-            if (!TryCommitCheckState(state, revision, out _))
+            SelfUpdateStateUpdateResult emptyCommit = TryCommitCheckState(state, revision, out _);
+            if (emptyCommit == SelfUpdateStateUpdateResult.RevisionChanged)
             {
                 return SupersededResult();
             }
-            return new UpdateCheckResult(UpdateCheckStatus.UpToDate, null, "已是最新版本。", UsedFallback: true);
+            return new UpdateCheckResult(UpdateCheckStatus.UpToDate, null, "已是最新版本。", UsedFallback: true, StatePersisted: emptyCommit == SelfUpdateStateUpdateResult.Committed);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -473,7 +594,7 @@ public sealed class SelfUpdateClient : IDisposable
         throw new HttpRequestException($"无法从官方发布资产响应读取精确大小：HTTP {(int)rangeResponse.StatusCode}");
     }
 
-    private UpdateCheckResult EvaluateFeed(string json, SelfUpdateVersion currentVersion, SelfUpdateState state, bool fromCache)
+    private UpdateCheckResult EvaluateFeed(string json, SelfUpdateVersion currentVersion, SelfUpdateState state, bool fromCache, bool statePersisted)
     {
         UpdateRelease? release;
         try
@@ -482,22 +603,49 @@ public sealed class SelfUpdateClient : IDisposable
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
-            return new UpdateCheckResult(UpdateCheckStatus.Failed, null, $"更新元数据解析失败：{ex.Message}", fromCache);
+            return new UpdateCheckResult(UpdateCheckStatus.Failed, null, $"更新元数据解析失败：{ex.Message}", fromCache, StatePersisted: statePersisted);
         }
-        return EvaluateRelease(release, state, fromCache, usedFallback: false);
+        return EvaluateRelease(release, currentVersion, state, fromCache, usedFallback: false, statePersisted);
     }
 
-    private static UpdateCheckResult EvaluateRelease(UpdateRelease? release, SelfUpdateState state, bool fromCache, bool usedFallback)
+    private UpdateCheckResult EvaluateRelease(UpdateRelease? release, SelfUpdateVersion currentVersion, SelfUpdateState state, bool fromCache, bool usedFallback, bool statePersisted = true)
     {
-        if (release is null)
+        if (release is null || !IsReleaseNewerForChannel(release, currentVersion, _options.Channel))
         {
-            return new UpdateCheckResult(UpdateCheckStatus.UpToDate, null, "已是最新版本。", fromCache, usedFallback);
+            Trace.TraceInformation("Abyss 更新检查：status=UpToDate version={0} fromCache={1} fallback={2} persisted={3}", FormatVersionIdentity(currentVersion), fromCache, usedFallback, statePersisted);
+            return new UpdateCheckResult(UpdateCheckStatus.UpToDate, null, "已是最新版本。", fromCache, usedFallback, statePersisted);
         }
         if (string.Equals(state.SkippedVersion, release.VersionText, StringComparison.OrdinalIgnoreCase))
         {
-            return new UpdateCheckResult(UpdateCheckStatus.Skipped, release, $"已跳过版本 v{release.VersionText}。", fromCache, usedFallback);
+            Trace.TraceInformation("Abyss 更新检查：status=Skipped current={0} version={1} asset={2} fromCache={3} fallback={4} persisted={5}", FormatVersionIdentity(currentVersion), release.VersionText, release.AssetName, fromCache, usedFallback, statePersisted);
+            return new UpdateCheckResult(UpdateCheckStatus.Skipped, release, $"已跳过版本 v{release.VersionText}。", fromCache, usedFallback, statePersisted);
         }
-        return new UpdateCheckResult(UpdateCheckStatus.UpdateAvailable, release, $"发现新版本 v{release.VersionText}。", fromCache, usedFallback);
+        Trace.TraceInformation("Abyss 更新检查：status=UpdateAvailable current={0} version={1} asset={2} fromCache={3} fallback={4} persisted={5}", FormatVersionIdentity(currentVersion), release.VersionText, release.AssetName, fromCache, usedFallback, statePersisted);
+        return new UpdateCheckResult(UpdateCheckStatus.UpdateAvailable, release, $"发现新版本 v{release.VersionText}。", fromCache, usedFallback, statePersisted);
+    }
+
+    private static string FormatVersionIdentity(SelfUpdateVersion version)
+    {
+        return string.IsNullOrEmpty(version.BuildMetadata) ? version.ToNormalizedString() : version.ToNormalizedString() + "+" + version.BuildMetadata;
+    }
+
+    private static bool IsReleaseNewerForChannel(UpdateRelease release, SelfUpdateVersion currentVersion, SelfUpdateChannel channel)
+    {
+        SelfUpdateVersion? candidate = SelfUpdateService.ParseSemanticVersion(release.VersionText);
+        if (candidate is null || candidate.CompareTo(currentVersion) <= 0)
+        {
+            return false;
+        }
+        return channel == SelfUpdateChannel.Preview || (!release.IsPrerelease && candidate.Prerelease is null);
+    }
+
+    private bool IsCachedWebsiteForCurrentChannel(SelfUpdateCachedRelease? cached, UpdateRelease release)
+    {
+        if (cached is null || !string.Equals(cached.Channel, _options.Channel.ToString(), StringComparison.Ordinal))
+        {
+            return false;
+        }
+        return _options.Channel == SelfUpdateChannel.Preview || (!cached.IsPrerelease && !release.IsPrerelease);
     }
 
     private UpdateCheckResult RecordFailure(SelfUpdateState state, long revision, string message, DateTimeOffset now)
@@ -505,14 +653,15 @@ public sealed class SelfUpdateClient : IDisposable
         state.ConsecutiveFailures = Math.Min(state.ConsecutiveFailures + 1, 20);
         state.NextCheckAt = null;
         state.LastFailureMessage = message;
-        if (!TryCommitCheckState(state, revision, out _))
+        SelfUpdateStateUpdateResult commit = TryCommitCheckState(state, revision, out _);
+        if (commit == SelfUpdateStateUpdateResult.RevisionChanged)
         {
             return SupersededResult();
         }
-        return new UpdateCheckResult(UpdateCheckStatus.Failed, null, message);
+        return new UpdateCheckResult(UpdateCheckStatus.Failed, null, message, StatePersisted: commit == SelfUpdateStateUpdateResult.Committed);
     }
 
-    private bool TryCommitCheckState(SelfUpdateState local, long expectedRevision, out SelfUpdateState committed)
+    private SelfUpdateStateUpdateResult TryCommitCheckState(SelfUpdateState local, long expectedRevision, out SelfUpdateState committed)
     {
         SelfUpdateStateUpdateResult outcome = _states.TryUpdate(expectedRevision, current =>
         {
@@ -525,7 +674,11 @@ public sealed class SelfUpdateClient : IDisposable
             current.ConsecutiveFailures = local.ConsecutiveFailures;
             current.LastFailureMessage = local.LastFailureMessage;
         }, out committed);
-        return outcome != SelfUpdateStateUpdateResult.RevisionChanged;
+        if (outcome == SelfUpdateStateUpdateResult.PersistFailed)
+        {
+            Trace.TraceWarning("Abyss 更新检查：检查状态未能写入 {0}，本次结果仍可使用，但缓存、退避或跳过设置未保存。", _states.Path);
+        }
+        return outcome;
     }
 
     private static UpdateCheckResult SupersededResult()
@@ -533,7 +686,7 @@ public sealed class SelfUpdateClient : IDisposable
         return new UpdateCheckResult(UpdateCheckStatus.Superseded, null, "更新检查结果已被新的设置取代。");
     }
 
-    private static SelfUpdateCachedRelease ToCachedRelease(UpdateRelease release)
+    private static SelfUpdateCachedRelease ToCachedRelease(UpdateRelease release, SelfUpdateChannel channel)
     {
         return new SelfUpdateCachedRelease
         {
@@ -547,6 +700,7 @@ public sealed class SelfUpdateClient : IDisposable
             AssetSize = release.AssetSize,
             Sha256 = release.Sha256,
             IsPrerelease = release.IsPrerelease,
+            Channel = channel.ToString(),
         };
     }
 
@@ -557,7 +711,13 @@ public sealed class SelfUpdateClient : IDisposable
             return null;
         }
         SelfUpdateVersion? version = SelfUpdateService.ParseSemanticVersion(cached.VersionText);
-        if (version is null || !Uri.TryCreate(cached.DownloadUrl, UriKind.Absolute, out Uri? downloadUri) || downloadUri.Scheme != Uri.UriSchemeHttps || cached.Sha256.Length != 64 || !cached.Sha256.All(Uri.IsHexDigit))
+        if (version is null
+            || SelfUpdateService.GetUpdateAssetPriority(cached.AssetName) < 0
+            || cached.AssetSize <= 16 * 1024
+            || !Uri.TryCreate(cached.DownloadUrl, UriKind.Absolute, out Uri? downloadUri)
+            || downloadUri.Scheme != Uri.UriSchemeHttps
+            || cached.Sha256.Length != 64
+            || !cached.Sha256.All(Uri.IsHexDigit))
         {
             return null;
         }
@@ -567,14 +727,19 @@ public sealed class SelfUpdateClient : IDisposable
         };
     }
 
-    public void SkipVersion(UpdateRelease release)
+    public bool SkipVersion(UpdateRelease release)
     {
-        _states.Update(state => state.SkippedVersion = release.VersionText);
+        SelfUpdateStateUpdateResult outcome = _states.TryMutate(state => state.SkippedVersion = release.VersionText, out _);
+        if (outcome == SelfUpdateStateUpdateResult.PersistFailed)
+        {
+            Trace.TraceWarning("Abyss 更新设置：跳过版本 v{0} 未能保存到 {1}。", release.VersionText, _states.Path);
+        }
+        return outcome == SelfUpdateStateUpdateResult.Committed;
     }
 
-    public void SetPreviewChannel(bool enabled)
+    public bool SetPreviewChannel(bool enabled)
     {
-        _states.Update(state =>
+        SelfUpdateStateUpdateResult outcome = _states.TryMutate(state =>
         {
             if (state.PreviewChannel != enabled)
             {
@@ -590,7 +755,12 @@ public sealed class SelfUpdateClient : IDisposable
                 state.SkippedVersion = null;
             }
             return enabled;
-        });
+        }, out _);
+        if (outcome == SelfUpdateStateUpdateResult.PersistFailed)
+        {
+            Trace.TraceWarning("Abyss 更新设置：更新通道未能保存到 {0}。", _states.Path);
+        }
+        return outcome == SelfUpdateStateUpdateResult.Committed;
     }
 
     public async Task<IReadOnlyList<MirrorSpeedResult>> BenchmarkMirrorsAsync(UpdateRelease release, CancellationToken cancellationToken = default)

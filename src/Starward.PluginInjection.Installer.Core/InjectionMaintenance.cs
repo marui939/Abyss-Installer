@@ -11,6 +11,20 @@ public sealed class StarwardUninstallResult
     public bool AlreadyOriginal { get; init; }
 }
 
+public sealed class StarwardUninstallHooks
+{
+    public Action<string>? AfterApplyRestore { get; init; }
+
+    public Action<string>? BeforeRollbackRestore { get; init; }
+}
+
+public sealed class StarwardUninstallOptions
+{
+    public string? WorkRoot { get; init; }
+
+    public StarwardUninstallHooks Hooks { get; init; } = new();
+}
+
 public static class StarwardInjectionMaintenance
 {
     public static string WorkRoot => InstallerWorkspace.Root;
@@ -46,15 +60,28 @@ public static class StarwardInjectionMaintenance
     {
         try
         {
+            InstallerWorkspace.EnsureRoot();
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+        return PreserveOriginalSnapshot(deltaManifest, officialManifest, WorkRoot, SnapshotDirectory);
+    }
+
+    private static bool PreserveOriginalSnapshot(PayloadManifest deltaManifest, PayloadManifest officialManifest, string workRoot, string snapshotDirectory)
+    {
+        try
+        {
             var required = RequiredOriginals(deltaManifest, officialManifest);
             if (required.Count == 0)
             {
                 return false;
             }
-            InstallerWorkspace.EnsureRoot();
-            Directory.CreateDirectory(SnapshotDirectory);
+            Directory.CreateDirectory(workRoot);
+            Directory.CreateDirectory(snapshotDirectory);
             var candidates = new List<string>();
-            foreach (string root in new[] { WorkRoot, LegacyWorkRoot })
+            foreach (string root in new[] { workRoot, LegacyWorkRoot })
             {
                 string backups = Path.Combine(root, "backups");
                 if (Directory.Exists(backups))
@@ -65,7 +92,7 @@ public static class StarwardInjectionMaintenance
             string legacySnapshot = Path.Combine(LegacyWorkRoot, "uninstall-originals");
             foreach ((string relative, string hash) in required)
             {
-                string destination = Path.Combine(SnapshotDirectory, relative.Replace('/', Path.DirectorySeparatorChar));
+                string destination = Path.Combine(snapshotDirectory, relative.Replace('/', Path.DirectorySeparatorChar));
                 if (File.Exists(destination) && HashFile(destination) == hash)
                 {
                     continue;
@@ -89,7 +116,7 @@ public static class StarwardInjectionMaintenance
                     }
                 }
             }
-            return required.All(x => File.Exists(Path.Combine(SnapshotDirectory, x.Relative.Replace('/', Path.DirectorySeparatorChar))) && HashFile(Path.Combine(SnapshotDirectory, x.Relative.Replace('/', Path.DirectorySeparatorChar))) == x.Hash);
+            return required.All(x => File.Exists(Path.Combine(snapshotDirectory, x.Relative.Replace('/', Path.DirectorySeparatorChar))) && HashFile(Path.Combine(snapshotDirectory, x.Relative.Replace('/', Path.DirectorySeparatorChar))) == x.Hash);
         }
         catch (Exception)
         {
@@ -97,8 +124,11 @@ public static class StarwardInjectionMaintenance
         }
     }
 
-    public static StarwardUninstallResult Uninstall(string installDirectory, PayloadManifest deltaManifest, PayloadManifest officialManifest, PayloadManifest expectedManifest, Action<int, string>? report = null)
+    public static StarwardUninstallResult Uninstall(string installDirectory, PayloadManifest deltaManifest, PayloadManifest officialManifest, PayloadManifest expectedManifest, Action<int, string>? report = null, StarwardUninstallOptions? options = null)
     {
+        bool useDefaultWorkRoot = string.IsNullOrWhiteSpace(options?.WorkRoot);
+        string workRoot = useDefaultWorkRoot ? WorkRoot : Path.GetFullPath(options!.WorkRoot!);
+        StarwardUninstallHooks hooks = options?.Hooks ?? new StarwardUninstallHooks();
         string target = Path.GetFullPath(installDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         InstallerPathSafety.EnsureNoReparsePoints(target);
         if (!File.Exists(Path.Combine(target, "Starward.exe")))
@@ -158,15 +188,23 @@ public static class StarwardInjectionMaintenance
             report?.Invoke(100, "Starward 官方文件已处于原始状态。");
             return new StarwardUninstallResult { AlreadyOriginal = true };
         }
-        InstallerWorkspace.EnsureRoot();
+        if (useDefaultWorkRoot)
+        {
+            InstallerWorkspace.EnsureRoot();
+        }
+        else
+        {
+            Directory.CreateDirectory(workRoot);
+        }
+        string snapshotDirectory = Path.Combine(workRoot, "uninstall-originals");
         var sources = new List<(string Relative, string Source, string Hash)>();
         if (restoreNeeded.Count > 0)
         {
-            PreserveOriginalSnapshot(deltaManifest, officialManifest);
+            PreserveOriginalSnapshot(deltaManifest, officialManifest, workRoot, snapshotDirectory);
             foreach ((string relative, string hash) in restoreNeeded)
             {
-                string snap = Path.Combine(SnapshotDirectory, relative.Replace('/', Path.DirectorySeparatorChar));
-                string? source = File.Exists(snap) && HashFile(snap) == hash ? snap : FindOriginalInBackups(relative, hash);
+                string snap = Path.Combine(snapshotDirectory, relative.Replace('/', Path.DirectorySeparatorChar));
+                string? source = File.Exists(snap) && HashFile(snap) == hash ? snap : FindOriginalInBackups(relative, hash, workRoot);
                 if (source is null)
                 {
                     throw new InstallerException(InstallFailureKind.IncompatibleBase, $"缺少可验证的官方原始文件备份：{relative}。无法安全还原 Starward，请重新安装官方 Starward 0.19.6。");
@@ -175,7 +213,7 @@ public static class StarwardInjectionMaintenance
             }
         }
         report?.Invoke(20, "正在备份当前增强组件以便回滚…");
-        string safetyRoot = Path.Combine(WorkRoot, "uninstall-backups", $"{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid().ToString("N")[..8]}");
+        string safetyRoot = Path.Combine(workRoot, "uninstall-backups", $"{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid().ToString("N")[..8]}");
         Directory.CreateDirectory(safetyRoot);
         var applied = new List<string>();
         var removed = new List<string>();
@@ -206,6 +244,7 @@ public static class StarwardInjectionMaintenance
                     try { if (File.Exists(temp)) File.Delete(temp); } catch { }
                 }
                 applied.Add(relative);
+                hooks.AfterApplyRestore?.Invoke(relative);
             }
             report?.Invoke(75, "正在移除仅由注入添加的组件…");
             foreach (PayloadFileEntry entry in removableAdded)
@@ -237,55 +276,104 @@ public static class StarwardInjectionMaintenance
         }
         catch (Exception ex)
         {
+            var rollbackErrors = new List<string>();
             foreach (string relative in applied)
             {
                 try
                 {
-                    string safety = Path.Combine(safetyRoot, relative.Replace('/', Path.DirectorySeparatorChar));
-                    if (File.Exists(safety))
+                    hooks.BeforeRollbackRestore?.Invoke(relative);
+                    string? error = RestoreFromSafety(safetyRoot, target, relative);
+                    if (error is not null)
                     {
-                        string destination = Path.Combine(target, relative.Replace('/', Path.DirectorySeparatorChar));
-                        string temp = $"{destination}.{Guid.NewGuid():N}.abyss-rollback.tmp";
-                        try
-                        {
-                            File.Copy(safety, temp, overwrite: true);
-                            File.Move(temp, destination, overwrite: true);
-                        }
-                        finally
-                        {
-                            try { if (File.Exists(temp)) File.Delete(temp); } catch { }
-                        }
+                        rollbackErrors.Add($"恢复 {relative} 失败：{error}");
                     }
                 }
-                catch (Exception)
+                catch (Exception rollbackException)
                 {
+                    rollbackErrors.Add($"恢复 {relative} 失败：{rollbackException.Message}");
                 }
             }
             foreach (string relative in removed)
             {
-                try
+                string? error = RestoreFromSafety(safetyRoot, target, relative);
+                if (error is not null)
                 {
-                    string safety = Path.Combine(safetyRoot, relative.Replace('/', Path.DirectorySeparatorChar));
-                    if (File.Exists(safety))
-                    {
-                        File.Copy(safety, Path.Combine(target, relative.Replace('/', Path.DirectorySeparatorChar)), overwrite: true);
-                    }
-                }
-                catch (Exception)
-                {
+                    rollbackErrors.Add($"还原已删除文件 {relative} 失败：{error}");
                 }
             }
-            if (ex is InstallerException)
+            if (rollbackErrors.Count > 0)
             {
+                string detail = string.Join("；", rollbackErrors.Take(3));
+                if (rollbackErrors.Count > 3)
+                {
+                    detail += $"；另有 {rollbackErrors.Count - 3} 项回滚失败";
+                }
+                throw new InstallerException(
+                    InstallFailureKind.RollbackFailed,
+                    $"卸载 Starward 注入失败：{ex.Message}；自动回滚未完整完成：{detail}。可恢复备份保留在 {safetyRoot}，请重新安装官方 Starward 0.19.6。",
+                    ex)
+                {
+                    RolledBack = false,
+                    BackupDirectory = safetyRoot,
+                    LogPath = (ex as InstallerException)?.LogPath,
+                };
+            }
+            if (ex is InstallerException installerException)
+            {
+                installerException.BackupDirectory ??= safetyRoot;
+                installerException.RolledBack = true;
                 throw;
             }
-            throw new InstallerException(InstallFailureKind.RollbackFailed, $"卸载 Starward 注入失败，已尝试回滚：{ex.Message}", ex);
+            throw new InstallerException(InstallFailureKind.Unknown, $"卸载 Starward 注入失败，已完整回滚到卸载前状态：{ex.Message}", ex)
+            {
+                BackupDirectory = safetyRoot,
+            };
         }
     }
 
-    private static string? FindOriginalInBackups(string relative, string hash)
+    private static string? RestoreFromSafety(string safetyRoot, string target, string relative)
     {
-        foreach (string root in new[] { WorkRoot, LegacyWorkRoot })
+        string? temp = null;
+        try
+        {
+            string safety = Path.Combine(safetyRoot, relative.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(safety))
+            {
+                return "安全备份不存在";
+            }
+            string expectedHash = HashFile(safety);
+            string destination = Path.Combine(target, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            temp = $"{destination}.{Guid.NewGuid():N}.abyss-rollback.tmp";
+            File.Copy(safety, temp, overwrite: false);
+            if (!string.Equals(HashFile(temp), expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return "回滚暂存文件校验失败";
+            }
+            File.Move(temp, destination, overwrite: true);
+            temp = null;
+            if (!File.Exists(destination) || !string.Equals(HashFile(destination), expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return "回滚后的目标文件校验失败";
+            }
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+        finally
+        {
+            if (temp is not null)
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
+        }
+    }
+
+    private static string? FindOriginalInBackups(string relative, string hash, string workRoot)
+    {
+        foreach (string root in new[] { workRoot, LegacyWorkRoot })
         {
             string backups = Path.Combine(root, "backups");
             if (!Directory.Exists(backups))

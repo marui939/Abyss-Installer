@@ -11,9 +11,10 @@ internal static class SelfUpdateFlow
         return new SelfUpdateStateStore().Load().PreviewChannel;
     }
 
-    public static void TogglePreviewChannel()
+    public static bool TogglePreviewChannel()
     {
-        new SelfUpdateStateStore().Update(state =>
+        var store = new SelfUpdateStateStore();
+        SelfUpdateStateUpdateResult outcome = store.TryMutate(state =>
         {
             state.PreviewChannel = !state.PreviewChannel;
             state.ETag = null;
@@ -26,7 +27,8 @@ internal static class SelfUpdateFlow
             state.ConsecutiveFailures = 0;
             state.SkippedVersion = null;
             return state.PreviewChannel;
-        });
+        }, out _);
+        return outcome == SelfUpdateStateUpdateResult.Committed;
     }
 
     public static async Task HandleMainFormShownAsync(InstallerForm form, string[] args)
@@ -116,7 +118,7 @@ internal static class SelfUpdateFlow
                 form.SetUpdateStatus("检查更新失败，点击重试", () => _ = CheckAndPromptAsync(form, ignoreCache: true));
                 return;
             }
-            form.SetUpdateStatus("", null);
+            form.SetUpdateStatus(result.StatePersisted ? "" : "检查结果未能保存，下次启动会重新检查", null);
             if (result.Status != UpdateCheckStatus.UpdateAvailable || result.Release is null)
             {
                 return;
@@ -126,9 +128,9 @@ internal static class SelfUpdateFlow
             {
                 if (available.ShowDialog(form) != DialogResult.OK)
                 {
-                    if (available.SkipRequested)
+                    if (available.SkipRequested && !client.SkipVersion(release))
                     {
-                        client.SkipVersion(release);
+                        MessageBox.Show(form, "未能保存“跳过此版本”设置，下次启动时可能再次提示。\n\n请检查本地状态目录的写入权限或磁盘空间。", "深渊安装器更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                     return;
                 }

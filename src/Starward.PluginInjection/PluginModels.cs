@@ -31,6 +31,11 @@ public sealed class InstalledPlugin
     public bool IsEnabled { get; init; }
     public bool IsValid { get; init; }
     public bool IsTrusted { get; set; }
+    public bool IsManifestTrusted { get; set; }
+    public bool IsUserTrusted { get; set; }
+    public bool IsDefaultTrusted { get; set; }
+    public PluginTrustSource TrustSource { get; set; }
+    public bool CanToggleTrust => IsValid;
     public string? Sha256 { get; init; }
     public string? Error { get; init; }
     public string? TrustError { get; set; }

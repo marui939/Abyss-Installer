@@ -263,6 +263,25 @@ internal sealed class AbyssInjectorService
                 }
                 return BuildStatus();
             }
+            if (method == "POST" && path == "/api/plugins/trust")
+            {
+                using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                string folder = doc.RootElement.TryGetProperty("folder", out JsonElement folderElement) ? folderElement.GetString() ?? "" : "";
+                bool trusted = doc.RootElement.TryGetProperty("trusted", out JsonElement trustedElement) && trustedElement.GetBoolean();
+                PluginOperationResult result;
+                lock (_pluginGate)
+                {
+                    PluginCatalogResult catalog = PluginCatalog.Scan(null, PluginTrust.Load(PluginTrust.DefaultManifestPath));
+                    InstalledPlugin? plugin = catalog.Plugins.FirstOrDefault(x => x.FolderName.Equals(folder, StringComparison.OrdinalIgnoreCase));
+                    result = plugin is null
+                        ? new PluginOperationResult(false, $"找不到插件：{folder}")
+                        : PluginCatalog.SetTrusted(catalog.RootPath, plugin, trusted);
+                }
+                Log($"修改插件信任 {folder} trusted={trusted} success={result.Success} error={result.Error}");
+                var status = BuildStatus();
+                status["operation"] = new Dictionary<string, object?> { ["success"] = result.Success, ["error"] = result.Error };
+                return status;
+            }
             if (method == "POST" && path == "/api/plugins/toggle")
             {
                 using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
@@ -381,6 +400,7 @@ internal sealed class AbyssInjectorService
             ["attemptCount"] = last is null ? 0 : 1,
             ["lastInjection"] = last,
             ["trustManifestAvailable"] = PluginTrust.Load(PluginTrust.DefaultManifestPath) is not null,
+            ["userTrustOverridesAvailable"] = PluginTrustOverrideStore.LoadDefault() is not null,
             ["pluginsRoot"] = catalog.RootPath,
             ["catalogError"] = catalog.Error,
             ["usable"] = catalog.IsUsable,
@@ -391,10 +411,16 @@ internal sealed class AbyssInjectorService
                 ["description"] = p.Description,
                 ["developer"] = p.Developer,
                 ["version"] = p.Version,
+                ["gameVersion"] = p.GameVersion,
                 ["isMain"] = p.IsMain,
                 ["isEnabled"] = p.IsEnabled,
                 ["isValid"] = p.IsValid,
                 ["isTrusted"] = p.IsTrusted,
+                ["isManifestTrusted"] = p.IsManifestTrusted,
+                ["isUserTrusted"] = p.IsUserTrusted,
+                ["isDefaultTrusted"] = p.IsDefaultTrusted,
+                ["canToggleTrust"] = p.CanToggleTrust,
+                ["trustSource"] = p.TrustSource.ToString(),
                 ["sha256"] = p.Sha256,
                 ["trustError"] = p.TrustError,
                 ["error"] = p.Error,

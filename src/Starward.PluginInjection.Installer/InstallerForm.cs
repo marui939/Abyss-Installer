@@ -200,7 +200,11 @@ internal sealed class InstallerForm : Form
             {
                 return;
             }
-            SelfUpdateFlow.TogglePreviewChannel();
+            if (!SelfUpdateFlow.TogglePreviewChannel())
+            {
+                SetUpdateStatus("更新通道设置未能保存，请检查状态目录权限或磁盘空间", null);
+                return;
+            }
             SupersedeUpdateRequests();
             RefreshUpdateChannelLabel();
             SetUpdateStatus("正在检查更新…", null);
@@ -615,16 +619,15 @@ internal sealed class InstallerForm : Form
         bool anyInjected = (_detection.HasStarward && _detection.StarwardInjection is LauncherInjectionState.Current or LauncherInjectionState.Outdated)
             || (_detection.HasMiHoYo && (_detection.MiHoYoInjection is LauncherInjectionState.Current or LauncherInjectionState.Outdated
                 || _detection.MiHoYoSupportedInjection is LauncherInjectionState.Current or LauncherInjectionState.Outdated));
-        selectionScroll.Controls.Add(MakeLabel(anyInjected ? "管理启动器插件注入" : "选择要安装插件注入的启动器", 14f, AbyssTheme.Text, 32, 7));
+        selectionScroll.Controls.Add(MakeLabel(anyInjected ? "插件注入管理" : "安装插件注入", 20f, AbyssTheme.Text, 32, 4, style: FontStyle.Bold));
         if (!hasStar && !hasMiHoYo)
         {
             BuildEmptyState(pageHeight, selectionScroll);
             StartPageAnimation();
             return;
         }
-        selectionScroll.Controls.Add(MakeLabel(anyInjected ? "已检测到注入状态；可重新安装、更新或一键卸载，已启用的启动器可选择操作。" : "已自动检测当前电脑，可同时勾选多个启动器。", 9.5f, AbyssTheme.Muted, 33, 42));
 
-        int y = 80;
+        int y = 52;
         if (hasStar)
         {
             bool supported = StarwardVersion.Matches(_detection.Starward.Version, StarwardPayloadVersion);
@@ -638,7 +641,7 @@ internal sealed class InstallerForm : Form
                 _detection.Starward.InstallDirectory!,
                 tag,
                 tagColor,
-                injection == LauncherInjectionState.Outdated ? "检测到旧版插件注入，可更新到当前增强版本" : (!supported ? "将恢复为内置 " + StarwardPayloadVersion + " 增强版" : null),
+                injection == LauncherInjectionState.Outdated ? "可更新到当前版本" : (!supported ? "将恢复内置增强版" : null),
                 _preselected is null || _preselected.Contains(InstallerApplication.StarwardTarget),
                 true,
                 injection,
@@ -681,7 +684,7 @@ internal sealed class InstallerForm : Form
                 _detection.MiHoYo.InstallDirectory!,
                 tag,
                 tagColor,
-                injected || legacyInjection ? null : supported ? "安装后会替换原版启动方式（由深渊挂起创建并注入原神）" : $"当前补丁仅适配 {MiHoYoPayloadVersion}",
+                injected || legacyInjection ? null : supported ? "安装后替换原版启动方式" : $"仅支持 {MiHoYoPayloadVersion}",
                 initiallyChecked,
                 supported || legacyInjection,
                 injection,
@@ -696,13 +699,13 @@ internal sealed class InstallerForm : Form
         var shared = new AbyssRoundedPanel
         {
             Location = new Point(32, y),
-            Size = new Size(FormWidth - 64, 86),
+            Size = new Size(FormWidth - 64, 64),
             FillColor = AbyssTheme.Surface,
             BorderColor = AbyssTheme.Border,
             CornerRadius = 12,
         };
-        shared.Controls.Add(MakeLabel(anyInjected ? "共享插件组件" : "内置插件组件", 10.5f, AbyssTheme.Accent, 18, 9, backColor: AbyssTheme.Surface));
-        shared.Controls.Add(MakeLabel(anyInjected ? "重新安装或更新会保留已有插件与配置；卸载注入只恢复启动器，不会删除此目录中的插件与个人配置。" : "将自动部署 5 个 Fufu 插件到所选目录；已有插件与配置会保留，不会覆盖你的修改。", 9.2f, AbyssTheme.Muted, 18, 32, FormWidth - 64 - 36, 48, backColor: AbyssTheme.Surface));
+        shared.Controls.Add(MakeLabel("内置插件 · 5 个", 11.5f, AbyssTheme.Text, 18, 8, backColor: AbyssTheme.Surface, style: FontStyle.Bold));
+        shared.Controls.Add(MakeLabel("FufuLauncher-Plugin · 显示全队技能CD · 帧数显示 · 自动拾取 · Drop-Plugin", 9.0f, AbyssTheme.TextSecondary, 18, 32, FormWidth - 64 - 28, 22, backColor: AbyssTheme.Surface));
         selectionScroll.Controls.Add(shared);
         y = shared.Bottom + SelectionSectionSpacing;
 
@@ -836,7 +839,7 @@ internal sealed class InstallerForm : Form
             Checked = _hidePluginFolder,
         };
         hideCheck.CheckedChanged += (_, _) => _hidePluginFolder = hideCheck.Checked;
-        var hideLabel = MakeLabel("隐藏此文件夹（在资源管理器中不显示）", 9.2f, AbyssTheme.Muted, 44, 77, panel.Width - 62, 22, backColor: AbyssTheme.Surface);
+        var hideLabel = MakeLabel("隐藏此文件夹", 9.2f, AbyssTheme.Muted, 44, 77, panel.Width - 62, 22, backColor: AbyssTheme.Surface);
         hideLabel.Click += (_, _) => hideCheck.Checked = !hideCheck.Checked;
         panel.Controls.Add(hideCheck);
         panel.Controls.Add(hideLabel);
@@ -900,7 +903,7 @@ internal sealed class InstallerForm : Form
         var icon = new AbyssStatusIcon { Kind = AbyssStatusKind.Warning, Location = new Point(24, 38), Size = new Size(58, 58) };
         panel.Controls.Add(icon);
         panel.Controls.Add(MakeLabel("未检测到 Starward 或米哈游启动器", 13f, AbyssTheme.Text, 102, 34, backColor: AbyssTheme.Surface));
-        panel.Controls.Add(MakeLabel("请先安装至少一个启动器，再点击「重新检测」。\n本次没有对电脑做任何修改。", 9.5f, AbyssTheme.Muted, 102, 68, FormWidth - 64 - 130, 58, backColor: AbyssTheme.Surface));
+        panel.Controls.Add(MakeLabel("请先安装至少一个启动器", 9.5f, AbyssTheme.Muted, 102, 68, FormWidth - 64 - 130, 30, backColor: AbyssTheme.Surface));
         scrollHost.Controls.Add(panel);
         var retry = new AbyssButton { Text = "重新检测", Primary = true, Location = new Point(FormWidth - 32 - 140, pageHeight - 68), Size = new Size(140, 42) };
         retry.Click += (_, _) =>
@@ -930,7 +933,7 @@ internal sealed class InstallerForm : Form
     {
         bool injected = injection is LauncherInjectionState.Current or LauncherInjectionState.Outdated;
         bool actionRow = injected || legacyUninstallOnly;
-        int cardHeight = actionRow ? 104 : 92;
+        int cardHeight = actionRow ? 112 : 100;
         var card = new AbyssRoundedPanel
         {
             Location = new Point(32, y),
@@ -960,10 +963,10 @@ internal sealed class InstallerForm : Form
         var tagLabel = MakeLabel(tag, 9f, tagColor, FormWidth - 64 - 140, actionRow ? 15 : 19, 122, 20, backColor: AbyssTheme.Surface);
         tagLabel.TextAlign = ContentAlignment.TopRight;
         card.Controls.Add(tagLabel);
-        card.Controls.Add(MakeLabel(path, 9.1f, AbyssTheme.Muted, 132, actionRow ? 37 : 44, FormWidth - 64 - 152, 20, backColor: AbyssTheme.Surface));
+        card.Controls.Add(MakeLabel(path, 9.1f, AbyssTheme.Muted, 132, actionRow ? 36 : 42, FormWidth - 64 - 152, 26, backColor: AbyssTheme.Surface));
         if (!string.IsNullOrEmpty(note) && !actionRow)
         {
-            card.Controls.Add(MakeLabel(note, 8.7f, enabled ? AbyssTheme.Accent : AbyssTheme.Red, 132, 65, FormWidth - 64 - 152, 18, backColor: AbyssTheme.Surface));
+            card.Controls.Add(MakeLabel(note, 8.7f, enabled ? AbyssTheme.Accent : AbyssTheme.Red, 132, 69, FormWidth - 64 - 152, 22, backColor: AbyssTheme.Surface));
         }
         if (legacyUninstallOnly && !isStarward)
         {
@@ -1112,15 +1115,7 @@ internal sealed class InstallerForm : Form
         var operations = new List<LauncherOperation>();
         if (_detection.HasStarward && _starSelected) operations.Add(_starAction);
         if (_detection.HasMiHoYo && _mihoyoSelected) operations.Add(_mihoyoAction);
-        string text = "开始安装";
-        if (operations.Count > 0)
-        {
-            if (operations.All(x => x == LauncherOperation.Uninstall)) text = "一键卸载";
-            else if (operations.All(x => x == LauncherOperation.Update)) text = "更新注入";
-            else if (operations.All(x => x == LauncherOperation.Reinstall)) text = "重新安装注入";
-            else if (operations.All(x => x is LauncherOperation.Uninstall or LauncherOperation.Reinstall or LauncherOperation.Update)) text = "执行操作";
-        }
-        _primaryActionButton.Text = text;
+        _primaryActionButton.Text = InstallerActionPlanner.GetPrimaryActionText(operations);
         _primaryActionButton.Invalidate();
     }
 
@@ -1142,6 +1137,25 @@ internal sealed class InstallerForm : Form
         }
         LauncherOperation starOperation = star ? _starAction : LauncherOperation.None;
         LauncherOperation mihoyoOperation = mihoyo ? _mihoyoAction : LauncherOperation.None;
+        if (InstallerActionPlanner.RequiresMixedActionConfirmation([starOperation, mihoyoOperation]))
+        {
+            var actions = new List<string>();
+            if (starOperation != LauncherOperation.None)
+            {
+                actions.Add($"Starward：{InstallerActionPlanner.DescribeOperation(starOperation)}插件注入");
+            }
+            if (mihoyoOperation != LauncherOperation.None)
+            {
+                actions.Add($"米哈游启动器：{InstallerActionPlanner.DescribeOperation(mihoyoOperation)}插件注入");
+            }
+            string message = "本次将执行包含卸载的组合操作：\n\n"
+                + string.Join("\n", actions)
+                + "\n\n卸载只会恢复对应启动器的原版运行方式，共享插件和个人配置会保留。是否继续？";
+            if (MessageBox.Show(this, message, "确认组合操作", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                return;
+            }
+        }
         bool needsPluginPath = starOperation is LauncherOperation.Install or LauncherOperation.Reinstall or LauncherOperation.Update
             || mihoyoOperation is LauncherOperation.Install or LauncherOperation.Reinstall or LauncherOperation.Update;
         string raw = _pathBox?.Text.Trim() ?? "";
@@ -1282,7 +1296,7 @@ internal sealed class InstallerForm : Form
         bool mihoyo = mihoyoOperation != LauncherOperation.None;
         bool pureUninstall = (starward || mihoyo) && (!starward || starOperation == LauncherOperation.Uninstall) && (!mihoyo || mihoyoOperation == LauncherOperation.Uninstall);
         _pageHost.Controls.Add(MakeLabel(pureUninstall ? "正在卸载启动器插件注入" : "正在处理启动器插件注入", 14f, AbyssTheme.Text, 32, 18));
-        _pageHost.Controls.Add(MakeLabel("请稍候，处理过程通常只需要几秒钟。", 9.5f, AbyssTheme.Muted, 33, 54));
+        _pageHost.Controls.Add(MakeLabel("请稍候", 9.5f, AbyssTheme.Muted, 33, 54));
         static string Describe(string name, LauncherOperation operation) => operation switch
         {
             LauncherOperation.Uninstall => name + "（卸载注入）",

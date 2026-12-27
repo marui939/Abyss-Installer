@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Starward.PluginInjection\Starward.PluginInjection.csproj" />
+    <EmbeddedResource Include="..\..\installer\release-contract.json" LogicalName="Starward.PluginInjection.Installer.Core.release-contract.json" />
   </ItemGroup>
 
 </Project>

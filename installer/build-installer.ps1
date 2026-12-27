@@ -43,6 +43,9 @@ if ([string]::IsNullOrWhiteSpace($installerVersion)) {
     throw '无法从安装器项目读取版本号。'
 }
 $expectedFourPartVersion = "$installerVersion.0"
+if ($installerVersion -notmatch '^\d+\.\d+\.\d+$' -or $expectedFourPartVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "安装器版本号不是有效的数字版本：Version=$installerVersion。"
+}
 if ($installerInformationalVersion -ne $installerVersion -or $installerFileVersion -ne $expectedFourPartVersion -or $installerAssemblyVersion -ne $expectedFourPartVersion) {
     throw "安装器版本字段不一致：Version=$installerVersion，InformationalVersion=$installerInformationalVersion，FileVersion=$installerFileVersion，AssemblyVersion=$installerAssemblyVersion。"
 }
@@ -53,9 +56,50 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
     }
 }
 Write-Host "版本门禁通过：深渊安装器 $installerVersion（FileVersion/AssemblyVersion $expectedFourPartVersion）。"
+$sourceRevision = ''
+$workingTreeDirty = $false
+try {
+    $revisionOutput = @(& git -C $repo rev-parse --short=12 HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $revisionOutput.Count -gt 0) {
+        $sourceRevision = ([string]$revisionOutput[0]).Trim()
+        $statusOutput = @(& git -C $repo status --porcelain --untracked-files=normal 2>$null)
+        if ($LASTEXITCODE -ne 0) {
+            $workingTreeDirty = $true
+        }
+        else {
+            $workingTreeDirty = @($statusOutput | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
+        }
+    }
+}
+catch {
+    $sourceRevision = ''
+    $workingTreeDirty = $false
+}
+if (-not [string]::IsNullOrWhiteSpace($SigningCertThumbprint)) {
+    if ([string]::IsNullOrWhiteSpace($sourceRevision)) {
+        throw '正式签名构建必须从 Git 工作区运行，以写入可追溯的来源提交。'
+    }
+    if ($workingTreeDirty) {
+        throw '正式签名构建要求 Git 工作区干净；请先提交或清理修改与未跟踪文件。本地未签名验证不受此限制，并会写入 -dirty 来源标记。'
+    }
+}
 $releaseDir = Join-Path $repo 'artifacts\release'
-$releaseAssetName = 'Abyss.exe'
+$releaseContractPath = Join-Path $PSScriptRoot 'release-contract.json'
+if (-not (Test-Path -LiteralPath $releaseContractPath -PathType Leaf)) {
+    throw "找不到发布资产契约：$releaseContractPath"
+}
+$releaseContract = Get-Content -LiteralPath $releaseContractPath -Raw -Encoding utf8 | ConvertFrom-Json
+$releaseAssetName = [string]$releaseContract.canonicalAssetName
+$legacyAssetNameTemplate = [string]$releaseContract.legacyAssetNameTemplate
+if ([string]::IsNullOrWhiteSpace($releaseAssetName) -or $releaseAssetName -notmatch '\.exe$' -or [string]::IsNullOrWhiteSpace($legacyAssetNameTemplate) -or -not $legacyAssetNameTemplate.Contains('{version}')) {
+    throw "发布资产契约无效：$releaseContractPath"
+}
+$compatibilityAssetName = $legacyAssetNameTemplate.Replace('{version}', $installerVersion)
+if ($compatibilityAssetName -notmatch '\.exe$' -or $compatibilityAssetName -eq $releaseAssetName) {
+    throw "兼容资产名无效：$compatibilityAssetName"
+}
 $releaseAsset = Join-Path $releaseDir $releaseAssetName
+$compatibilityAsset = Join-Path $releaseDir $compatibilityAssetName
 $checksumManifest = Join-Path $releaseDir 'SHA256SUMS.txt'
 
 foreach ($required in @('Starward.exe', 'Starward.dll', 'Starward.PluginInjection.dll', 'Starward.runtimeconfig.json')) {
@@ -236,17 +280,32 @@ else {
 }
 
 $testProject = Join-Path $repo 'tests\Starward.PluginInjection.Installer.Tests\Starward.PluginInjection.Installer.Tests.csproj'
-Write-Host '5/7 运行安装器回归测试（含真实载荷与插件快照）...'
-& $dotnet test $testProject -c Release --nologo -v:minimal
+Write-Host '5/7 运行安装器离线回归测试（含真实载荷与插件快照）...'
+& $dotnet test $testProject -c Release --nologo -v:minimal --filter "Category!=Live"
 if ($LASTEXITCODE -ne 0) {
     throw "安装器回归测试失败，退出码：$LASTEXITCODE；已中止发布。"
+}
+if (-not [string]::IsNullOrWhiteSpace($SigningCertThumbprint)) {
+    if ($env:ABYSS_RUN_LIVE_UPDATE_TESTS -ne '1') {
+        throw '正式发布构建必须设置 ABYSS_RUN_LIVE_UPDATE_TESTS=1 并运行真实发布契约测试；未运行的真实测试不得计为通过。'
+    }
+    Write-Host '5b/7 运行真实 GitHub Release 更新契约测试...'
+    & $dotnet test $testProject -c Release --no-build --nologo -v:minimal --filter "Category=Live"
+    if ($LASTEXITCODE -ne 0) {
+        throw "真实发布契约测试失败，退出码：$LASTEXITCODE；已中止发布。"
+    }
 }
 
 Write-Host '6/7 生成精简单文件安装器（复用系统已安装的 .NET 11 Desktop Runtime）...'
 if (Test-Path -LiteralPath $publishDir) {
     Remove-Item -LiteralPath $publishDir -Recurse -Force
 }
-& $dotnet publish $project -c Release -r win-x64 -o $publishDir --self-contained false -p:EnableCompressionInSingleFile=false --nologo -v:minimal "-p:PayloadPackageDir=$packageDir"
+$publishArguments = @($project, '-c', 'Release', '-r', 'win-x64', '-o', $publishDir, '--self-contained', 'false', '-p:EnableCompressionInSingleFile=false', '--nologo', '-v:minimal', "-p:PayloadPackageDir=$packageDir")
+if (-not [string]::IsNullOrWhiteSpace($sourceRevision)) {
+    $sourceMarker = if ($workingTreeDirty) { "$sourceRevision-dirty" } else { $sourceRevision }
+    $publishArguments += "-p:InformationalVersion=$installerVersion+$sourceMarker"
+}
+& $dotnet publish @publishArguments
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish 失败，退出码：$LASTEXITCODE"
 }
@@ -322,26 +381,33 @@ if (-not [string]::IsNullOrWhiteSpace($SigningCertThumbprint)) {
     }
     New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
     Copy-Item -LiteralPath $finalExe -Destination $releaseAsset -Force
-    $releaseHash = (Get-FileHash -LiteralPath $releaseAsset -Algorithm SHA256).Hash
-    if ($releaseHash -ne $finalHash) {
-        throw '发布资产副本的 SHA-256 与已签名安装器不一致。'
+    Copy-Item -LiteralPath $finalExe -Destination $compatibilityAsset -Force
+    foreach ($publishedAsset in @($releaseAsset, $compatibilityAsset)) {
+        $publishedHash = (Get-FileHash -LiteralPath $publishedAsset -Algorithm SHA256).Hash
+        if ($publishedHash -ne $finalHash) {
+            throw "发布资产副本 $([System.IO.Path]::GetFileName($publishedAsset)) 的 SHA-256 与已签名安装器不一致。"
+        }
     }
-    $sumLine = "$($releaseHash.ToLowerInvariant())  $releaseAssetName"
+    $releaseNames = @($releaseAssetName, $compatibilityAssetName)
+    $sumLines = @($releaseNames | ForEach-Object { "$($finalHash.ToLowerInvariant())  $_" })
     $existingSums = @()
     if (Test-Path -LiteralPath $checksumManifest -PathType Leaf) {
-        $existingSums = @(Get-Content -LiteralPath $checksumManifest -Encoding ascii | Where-Object { $_ -and ($_ -notmatch "\s+$([regex]::Escape($releaseAssetName))$") })
+        $existingSums = @(Get-Content -LiteralPath $checksumManifest -Encoding ascii | Where-Object {
+            $line = $_
+            $line -and -not ($releaseNames | Where-Object { $line -match "\s+$([regex]::Escape($_))$" })
+        })
     }
-    $sumLines = @($existingSums + $sumLine)
-    [System.IO.File]::WriteAllLines($checksumManifest, $sumLines, [System.Text.UTF8Encoding]::new($false))
-    Write-Host "发布资产：$releaseAsset"
+    [System.IO.File]::WriteAllLines($checksumManifest, @($existingSums + $sumLines), [System.Text.UTF8Encoding]::new($false))
+    Write-Host "规范发布资产：$releaseAsset"
+    Write-Host "兼容旧更新器资产：$compatibilityAsset（与规范资产同字节、同摘要）"
     Write-Host "发布摘要：$checksumManifest"
-    Write-Host '上传到 GitHub Release 后请运行 installer\verify-installer-release.ps1，确认远端资产名、大小和 API digest 与本地发布资产一致。'
+    Write-Host '上传到 GitHub Release 后请运行 installer\verify-installer-release.ps1，确认规范资产及兼容别名、大小和 API digest 与本地发布资产一致。'
 }
 else {
     if (Test-Path -LiteralPath $releaseDir) {
         Remove-Item -LiteralPath $releaseDir -Recurse -Force
     }
-    Write-Warning "本次为未签名构建，不生成正式发布资产 $releaseAssetName。"
+    Write-Warning "本次为未签名构建，不生成正式发布资产 $releaseAssetName 与 $compatibilityAssetName。"
 }
 
 if ($CopyToDesktop) {

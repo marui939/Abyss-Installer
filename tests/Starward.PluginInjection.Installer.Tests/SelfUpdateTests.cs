@@ -99,6 +99,9 @@ public sealed class SelfUpdateTests
         Assert.NotNull(final);
         Assert.Equal("1.3.0", final!.VersionText);
         Assert.Equal("1.3.0", SelfUpdateService.ResolveCurrentVersion("not-a-version", new Version(1, 3, 0, 0)).ToNormalizedString());
+        SelfUpdateVersion dirtyBuild = SelfUpdateService.ResolveCurrentVersion("1.2.3+1305f6ba2840-dirty", new Version(1, 2, 3, 0));
+        Assert.Equal("1.2.3", dirtyBuild.ToNormalizedString());
+        Assert.Equal("1305f6ba2840-dirty", dirtyBuild.BuildMetadata);
     }
 
     [Fact]
@@ -130,6 +133,34 @@ public sealed class SelfUpdateTests
         Assert.NotNull(release);
         Assert.Equal("Abyss.exe", release!.AssetName);
         Assert.Equal("https://github.com/marui939/Abyss-Installer/releases/download/v1.2.2/Abyss.exe", release.DownloadUrl.AbsoluteUri);
+    }
+
+    [Fact]
+    public void Release_contract_prefers_the_canonical_asset_and_keeps_legacy_alias_compatibility()
+    {
+        Assert.Equal("Abyss.exe", SelfUpdateService.UpdateAssetName);
+        Assert.Equal(0, SelfUpdateService.GetUpdateAssetPriority("Abyss.exe"));
+        Assert.Equal(0, SelfUpdateService.GetUpdateAssetPriority("abyss.EXE"));
+        Assert.Equal(1, SelfUpdateService.GetUpdateAssetPriority("Abyss-Installer-1.2.3-win-x64.exe"));
+        Assert.Equal(-1, SelfUpdateService.GetUpdateAssetPriority("Abyss.zip"));
+        Assert.Equal(-1, SelfUpdateService.GetUpdateAssetPriority("Abyss.exe.sha256"));
+    }
+
+    [Fact]
+    public void Invalid_canonical_asset_does_not_hide_a_valid_legacy_alias()
+    {
+        const string json = """
+        [{"tag_name":"v1.2.3","name":"深渊安装器 1.2.3","draft":false,"prerelease":false,"body":"","html_url":"https://github.com/marui939/Abyss-Installer/releases/tag/v1.2.3","assets":[
+          {"name":"Abyss.exe","size":18000000,"digest":"sha256:not-a-valid-digest","browser_download_url":"https://github.com/marui939/Abyss-Installer/releases/download/v1.2.3/Abyss.exe"},
+          {"name":"Abyss-Installer-1.2.3-win-x64.exe","size":18000000,"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","browser_download_url":"https://github.com/marui939/Abyss-Installer/releases/download/v1.2.3/Abyss-Installer-1.2.3-win-x64.exe"}
+        ]}]
+        """;
+        UpdateRelease? release = SelfUpdateService.ParseLatestRelease(json, new Version(1, 2, 2, 0));
+        Assert.NotNull(release);
+        Assert.Equal("Abyss-Installer-1.2.3-win-x64.exe", release!.AssetName);
+        Assert.Equal("https://github.com/marui939/Abyss-Installer/releases/download/v1.2.3/Abyss-Installer-1.2.3-win-x64.exe", release.DownloadUrl.AbsoluteUri);
+        Assert.Equal(18_000_000, release.AssetSize);
+        Assert.Equal(Digest, release.Sha256);
     }
 
     [Fact]

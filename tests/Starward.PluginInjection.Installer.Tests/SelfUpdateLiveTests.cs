@@ -4,14 +4,10 @@ namespace Starward.PluginInjection.Installer.Tests;
 
 public sealed class SelfUpdateLiveTests
 {
-    [Fact]
+    [LiveFact]
     [Trait("Category", "Live")]
     public async Task Live_github_official_metadata_works_when_anonymous_api_is_limited()
     {
-        if (!string.Equals(Environment.GetEnvironmentVariable("ABYSS_RUN_LIVE_UPDATE_TESTS"), "1", StringComparison.Ordinal))
-        {
-            return;
-        }
         using var temp = new TempDirectory();
         bool expectFallback = Environment.GetEnvironmentVariable("ABYSS_LIVE_EXPECT_FALLBACK") == "1";
         string? resultFile = Environment.GetEnvironmentVariable("ABYSS_LIVE_RESULT_FILE");
@@ -40,6 +36,8 @@ public sealed class SelfUpdateLiveTests
             Assert.True(preview.Release!.Version.CompareTo(new Version(1, 2, 0, 0)) >= 0);
             Assert.True(preview.Release.AssetSize > 16 * 1024);
             Assert.Equal(64, preview.Release.Sha256.Length);
+            Assert.Equal(SelfUpdateService.UpdateAssetName, preview.Release.AssetName);
+            Assert.Equal(0, SelfUpdateService.GetUpdateAssetPriority(preview.Release.AssetName));
             if (expectFallback)
             {
                 Assert.True(preview.UsedFallback);
@@ -56,6 +54,11 @@ public sealed class SelfUpdateLiveTests
             UpdateCheckResult stable = await stableClient.CheckForUpdateAsync(oldVersion);
             Record($"stable-1.1.7: status={stable.Status} fallback={stable.UsedFallback} cache={stable.FromCache} version={stable.Release?.VersionText} message={stable.Message}");
             Assert.NotEqual(UpdateCheckStatus.Failed, stable.Status);
+            if (stable.Release is not null)
+            {
+                Assert.Equal(SelfUpdateService.UpdateAssetName, stable.Release.AssetName);
+                Assert.Equal(0, SelfUpdateService.GetUpdateAssetPriority(stable.Release.AssetName));
+            }
             if (expectFallback)
             {
                 Assert.True(stable.UsedFallback);
@@ -87,5 +90,16 @@ public sealed class SelfUpdateLiveTests
         }
 
         _ = lines;
+    }
+}
+
+public sealed class LiveFactAttribute : FactAttribute
+{
+    public LiveFactAttribute()
+    {
+        if (!string.Equals(Environment.GetEnvironmentVariable("ABYSS_RUN_LIVE_UPDATE_TESTS"), "1", StringComparison.Ordinal))
+        {
+            Skip = "真实发布契约测试需显式启用：设置 ABYSS_RUN_LIVE_UPDATE_TESTS=1 后以 Category=Live 运行；发布构建会强制要求实际执行。";
+        }
     }
 }

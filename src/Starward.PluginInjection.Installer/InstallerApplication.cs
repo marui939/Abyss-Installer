@@ -273,6 +273,7 @@ internal static class InstallerApplication
         var summary = new AbyssInstallSummary { StarwardSelected = starOperation != LauncherOperation.None, MiHoYoSelected = mihoyoOperation != LauncherOperation.None, HideFolderRequested = hideFolder };
         try
         {
+            mihoyoOperation = InstallerActionPlanner.NormalizeMiHoYoOperation(mihoyoOperation, detection.MiHoYoInjection);
             bool starInstalls = starOperation is LauncherOperation.Install or LauncherOperation.Reinstall or LauncherOperation.Update;
             bool starUninstalls = starOperation == LauncherOperation.Uninstall;
             bool mihoyoInstalls = mihoyoOperation is LauncherOperation.Install or LauncherOperation.Reinstall or LauncherOperation.Update;

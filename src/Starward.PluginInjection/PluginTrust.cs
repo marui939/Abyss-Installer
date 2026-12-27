@@ -24,7 +24,57 @@ public sealed class PluginTrustManifest
     public List<TrustedPluginEntry> Plugins { get; set; } = [];
 }
 
-public sealed record PluginTrustCheck(bool IsTrusted, string? Error = null);
+public enum PluginTrustSource
+{
+    None,
+    SealedManifest,
+    UserOverride,
+    DefaultTrusted,
+}
+
+public sealed record PluginTrustCheck(bool IsTrusted, string? Error = null)
+{
+    public PluginTrustSource Source { get; init; }
+
+    public bool IsManifestTrusted { get; init; }
+
+    public bool IsUserTrusted { get; init; }
+
+    public bool IsDefaultTrusted { get; init; }
+}
+
+public static class PluginTrustDefaults
+{
+    private sealed record DefaultTrustedEntry(string FolderName, string DllFileName, string Sha256);
+
+    private static readonly DefaultTrustedEntry[] Entries =
+    [
+        new("Autopickup", "Autopickup.dll", "2d399f3c282513d4cf7299b684b1d1940a4fb4b6e8bf24e39834f0d7dbd69807"),
+        new("Autopickup", "Autopickup.dll", "6cd9b2cac2f6a187e9d9f8daf348e0bdb4c4adb02c0f2da473cd748fbb79b327"),
+        new("FPS", "FPS.dll", "31ae02ffb0f37b1443423aa6483cfc2bbe1d6ae31b9468e10e69a5e2104f61b6"),
+        new("FPS", "FPS.dll", "6561a5b862608f556d4a6497e084776273185eb6060476227c0dc2d451bff1ca"),
+        new("FuFuPlugin", "FufuLauncher.UnlockerIsland.dll", "f9a92bb3d5d59a362077532f05625f0c41f737df37473eb843f8aaaf0d2f89db"),
+        new("FuFuPlugin", "FufuLauncher.UnlockerIsland.dll", "455c459d07d35586f2552a0963e071d20dbc1ebd4adbe8ebf6fde9e08ccba671"),
+    ];
+
+    public static bool Matches(string folderName, string dllFileName, string? sha256)
+    {
+        if (string.IsNullOrWhiteSpace(sha256))
+        {
+            return false;
+        }
+        foreach (DefaultTrustedEntry entry in Entries)
+        {
+            if (string.Equals(entry.FolderName, folderName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(entry.DllFileName, dllFileName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(entry.Sha256, sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+}
 
 public static class PluginTrust
 {
@@ -127,45 +177,162 @@ public static class PluginTrust
         }
     }
 
-    public static PluginTrustCheck Check(string rootPath, InstalledPlugin plugin, PluginTrustManifest? manifest)
+    public static PluginTrustCheck Check(string rootPath, InstalledPlugin plugin, PluginTrustManifest? manifest, PluginTrustOverrideManifest? overrides = null)
     {
-        if (manifest is null)
-        {
-            return new PluginTrustCheck(false, "缺少可信插件清单，请重新运行深渊安装器封存当前插件版本。");
-        }
-        string root;
-        string directory;
         try
         {
-            root = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            directory = Path.GetFullPath(plugin.DirectoryPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string root = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string directory = Path.GetFullPath(plugin.DirectoryPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!string.Equals(Path.GetDirectoryName(directory), root, StringComparison.OrdinalIgnoreCase))
+            {
+                return new PluginTrustCheck(false, "插件目录不在当前插件根目录的直接子目录中。");
+            }
         }
         catch (Exception ex)
         {
             return new PluginTrustCheck(false, $"插件路径无效：{ex.Message}");
         }
-        string manifestRoot = Path.GetFullPath(manifest.PluginRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (!string.Equals(root, manifestRoot, StringComparison.OrdinalIgnoreCase))
+        return CheckHash(rootPath, plugin.FolderName, plugin.DeclaredFileName, plugin.Sha256, manifest, overrides, plugin.DisplayName);
+    }
+
+    public static PluginTrustCheck CheckHash(string rootPath, string folderName, string dllFileName, string? sha256, PluginTrustManifest? manifest, PluginTrustOverrideManifest? overrides = null, string? displayName = null)
+    {
+        string root;
+        string manifestRoot = string.Empty;
+        try
         {
-            return new PluginTrustCheck(false, "可信清单不是为当前插件目录封存的，请重新运行深渊安装器。");
+            root = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (manifest is not null)
+            {
+                manifestRoot = Path.GetFullPath(manifest.PluginRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
         }
-        if (string.IsNullOrWhiteSpace(plugin.Sha256))
+        catch (Exception ex)
+        {
+            return new PluginTrustCheck(false, $"插件路径无效：{ex.Message}");
+        }
+        if (string.IsNullOrWhiteSpace(sha256))
         {
             return new PluginTrustCheck(false, "无法计算插件哈希。");
         }
+        string label = string.IsNullOrWhiteSpace(displayName) ? folderName : displayName;
+        string sealedError = manifest is null
+            ? "缺少可信插件清单，请重新运行深渊安装器封存当前插件版本。"
+            : !string.Equals(root, manifestRoot, StringComparison.OrdinalIgnoreCase)
+                ? "可信清单不是为当前插件目录封存的，请重新运行深渊安装器。"
+                : EvaluateSealed(manifest, folderName, dllFileName, sha256, out bool missing)
+                    ? null!
+                    : missing
+                        ? $"插件“{label}”的当前版本未受信任，请重新运行深渊安装器或在插件设置中开启“信任此插件”。"
+                        : $"插件“{label}”的 DLL 哈希与可信清单不一致，可能是未知版本或被替换。";
+        if (TryEvaluateRevoked(root, folderName, dllFileName, sha256, overrides))
+        {
+            return new PluginTrustCheck(false, $"插件“{label}”的信任已关闭，请在插件设置中重新开启“信任此插件”。");
+        }
+        if (sealedError is null)
+        {
+            return new PluginTrustCheck(true) { Source = PluginTrustSource.SealedManifest, IsManifestTrusted = true };
+        }
+        bool defaultMatch = PluginTrustDefaults.Matches(folderName, dllFileName, sha256);
+        if (defaultMatch)
+        {
+            return new PluginTrustCheck(true) { Source = PluginTrustSource.DefaultTrusted, IsDefaultTrusted = true };
+        }
+        if (TryEvaluateOverride(root, folderName, dllFileName, sha256, overrides, out bool staleOverride))
+        {
+            return new PluginTrustCheck(true) { Source = PluginTrustSource.UserOverride, IsUserTrusted = true };
+        }
+        if (staleOverride)
+        {
+            sealedError = $"插件“{label}”的 DLL 已变化，之前的信任不再适用，请在插件设置中重新开启“信任此插件”。";
+        }
+        return new PluginTrustCheck(false, sealedError);
+    }
+
+    private static bool EvaluateSealed(PluginTrustManifest manifest, string folderName, string dllFileName, string sha256, out bool missing)
+    {
         TrustedPluginEntry? entry = manifest.Plugins.FirstOrDefault(x =>
-            string.Equals(x.FolderName, plugin.FolderName, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(x.DllFileName, plugin.DeclaredFileName, StringComparison.OrdinalIgnoreCase));
-        if (entry is null || entry.Sha256.Length != 64)
+            string.Equals(x.FolderName, folderName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.DllFileName, dllFileName, StringComparison.OrdinalIgnoreCase));
+        missing = entry is null || entry.Sha256.Length != 64;
+        return !missing && MatchesHash(entry!.Sha256, sha256);
+    }
+
+    private static bool TryEvaluateOverride(string root, string folderName, string dllFileName, string sha256, PluginTrustOverrideManifest? overrides, out bool staleOverride)
+    {
+        staleOverride = false;
+        if (overrides is null || overrides.SchemaVersion != PluginTrustOverrideStore.CurrentSchemaVersion || overrides.Plugins.Count == 0)
         {
-            return new PluginTrustCheck(false, $"插件“{plugin.DisplayName}”的当前版本未受信任，请重新运行深渊安装器或显式信任此版本。");
+            return false;
         }
-        byte[] expected = Encoding.ASCII.GetBytes(entry.Sha256.ToLowerInvariant());
-        byte[] actual = Encoding.ASCII.GetBytes(plugin.Sha256.ToLowerInvariant());
-        if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
+        string overrideRoot;
+        try
         {
-            return new PluginTrustCheck(false, $"插件“{plugin.DisplayName}”的 DLL 哈希与可信清单不一致，可能是未知版本或被替换。");
+            overrideRoot = PluginTrustOverrideStore.NormalizeRoot(overrides.PluginRoot);
         }
-        return new PluginTrustCheck(true);
+        catch (Exception)
+        {
+            return false;
+        }
+        if (!string.Equals(root, overrideRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        UserTrustedPluginEntry? entry = overrides.Plugins.FirstOrDefault(x =>
+            string.Equals(x.FolderName, folderName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.DllFileName, dllFileName, StringComparison.OrdinalIgnoreCase));
+        if (entry is null)
+        {
+            return false;
+        }
+        if (!MatchesHash(entry.Sha256, sha256))
+        {
+            staleOverride = true;
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TryEvaluateRevoked(string root, string folderName, string dllFileName, string sha256, PluginTrustOverrideManifest? overrides)
+    {
+        if (overrides is null || overrides.SchemaVersion != PluginTrustOverrideStore.CurrentSchemaVersion || overrides.RevokedPlugins.Count == 0)
+        {
+            return false;
+        }
+        string overrideRoot;
+        try
+        {
+            overrideRoot = PluginTrustOverrideStore.NormalizeRoot(overrides.PluginRoot);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+        if (!string.Equals(root, overrideRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        UserRevokedPluginEntry? entry = overrides.RevokedPlugins.FirstOrDefault(x =>
+            string.Equals(x.FolderName, folderName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.DllFileName, dllFileName, StringComparison.OrdinalIgnoreCase));
+        return entry is not null && MatchesHash(entry.Sha256, sha256);
+    }
+
+    private static bool MatchesHash(string expected, string actual)
+    {
+        if (expected.Length != 64 || actual.Length != 64)
+        {
+            return false;
+        }
+        try
+        {
+            byte[] left = Encoding.ASCII.GetBytes(expected.ToLowerInvariant());
+            byte[] right = Encoding.ASCII.GetBytes(actual.ToLowerInvariant());
+            return left.Length == right.Length && CryptographicOperations.FixedTimeEquals(left, right);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 }

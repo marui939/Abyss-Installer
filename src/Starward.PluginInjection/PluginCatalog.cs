@@ -17,8 +17,9 @@ public static class PluginCatalog
             : Path.GetFullPath(configuredPath.Trim());
     }
 
-    public static PluginCatalogResult Scan(string? configuredPath, PluginTrustManifest? trustManifest = null)
+    public static PluginCatalogResult Scan(string? configuredPath, PluginTrustManifest? trustManifest = null, PluginTrustOverrideManifest? trustOverrides = null)
     {
+        trustOverrides ??= PluginTrustOverrideStore.LoadDefault();
         string root;
         try
         {
@@ -43,8 +44,12 @@ public static class PluginCatalog
             InstalledPlugin plugin = ReadPlugin(configPath);
             if (plugin.Sha256 is not null)
             {
-                PluginTrustCheck trust = PluginTrust.Check(root, plugin, trustManifest);
+                PluginTrustCheck trust = PluginTrust.Check(root, plugin, trustManifest, trustOverrides);
                 plugin.IsTrusted = trust.IsTrusted;
+                plugin.IsManifestTrusted = trust.IsManifestTrusted;
+                plugin.IsUserTrusted = trust.IsUserTrusted;
+                plugin.IsDefaultTrusted = trust.IsDefaultTrusted;
+                plugin.TrustSource = trust.Source;
                 plugin.TrustError = trust.Error;
             }
             plugins.Add(plugin);
@@ -56,10 +61,10 @@ public static class PluginCatalog
 
     public static PluginLaunchPlan BuildLaunchPlan(string? configuredPath)
     {
-        return BuildLaunchPlan(configuredPath, PluginTrust.Load(PluginTrust.DefaultManifestPath), requireTrust: true);
+        return BuildLaunchPlan(configuredPath, PluginTrust.Load(PluginTrust.DefaultManifestPath), requireTrust: true, PluginTrustOverrideStore.LoadDefault());
     }
 
-    public static PluginLaunchPlan BuildLaunchPlan(string? configuredPath, PluginTrustManifest? trustManifest, bool requireTrust)
+    public static PluginLaunchPlan BuildLaunchPlan(string? configuredPath, PluginTrustManifest? trustManifest, bool requireTrust, PluginTrustOverrideManifest? trustOverrides = null)
     {
         string root;
         try
@@ -70,7 +75,11 @@ public static class PluginCatalog
         {
             return new PluginLaunchPlan { Error = $"插件目录路径无效：{ex.Message}" };
         }
-        PluginCatalogResult catalog = Scan(root, requireTrust ? trustManifest : null);
+        if (requireTrust && trustOverrides is null)
+        {
+            trustOverrides = PluginTrustOverrideStore.LoadDefault();
+        }
+        PluginCatalogResult catalog = Scan(root, requireTrust ? trustManifest : null, trustOverrides);
         if (catalog.Error is not null)
         {
             return new PluginLaunchPlan { Error = catalog.Error };
@@ -118,12 +127,18 @@ public static class PluginCatalog
         };
     }
 
+    public static PluginOperationResult SetTrusted(string rootPath, InstalledPlugin plugin, bool trusted, string? overrideStorePath = null)
+    {
+        ArgumentNullException.ThrowIfNull(plugin);
+        if (!plugin.IsValid || string.IsNullOrWhiteSpace(plugin.Sha256))
+        {
+            return new PluginOperationResult(false, "插件入口文件不可用，无法修改信任状态。");
+        }
+        return PluginTrustOverrideStore.SetTrusted(rootPath, plugin, trusted, overrideStorePath);
+    }
+
     public static PluginOperationResult SetEnabled(InstalledPlugin plugin, bool enabled)
     {
-        if (plugin.IsMain)
-        {
-            return new PluginOperationResult(false, "主插件由“启用注入”总开关控制，不单独修改文件。");
-        }
         try
         {
             string directory = Path.GetFullPath(plugin.DirectoryPath);
