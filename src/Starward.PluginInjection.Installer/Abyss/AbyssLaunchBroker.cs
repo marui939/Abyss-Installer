@@ -117,20 +117,45 @@ internal sealed class AbyssLaunchBroker
                 await FinishAsync("disabled", "插件注入总开关已关闭，本次由官方启动器正常启动。", null);
                 return;
             }
-            PluginLaunchPlan plan = PluginCatalog.BuildLaunchPlan(null);
-            if (!plan.Success)
-            {
-                var failed = new AbyssInjectionAttempt { Time = DateTimeOffset.Now, Success = false, Error = plan.Error };
-                WriteResult(failed);
-                await FinishAsync("failed", plan.Error ?? "插件预检失败。", failed);
-                return;
-            }
             string? executable = LocateGameExecutable();
             if (executable is null || !SignedImageVerifier.IsTrustedGameExecutable(executable))
             {
                 var failed = new AbyssInjectionAttempt { Time = DateTimeOffset.Now, Success = false, Error = "未找到可由挂起助手启动的、具有有效 miHoYo/HoYoverse 签名的原神可执行文件。" };
                 WriteResult(failed);
                 await FinishAsync("failed", failed.Error!, failed);
+                return;
+            }
+            string gameVersion = PluginGameVersionGuard.ReadGameVersion(Path.GetDirectoryName(executable));
+            PluginTrustManifest? trustManifest = PluginTrust.Load(PluginTrust.DefaultManifestPath);
+            PluginCatalogResult rawCatalog = PluginCatalog.Scan(null, trustManifest, gameVersion: gameVersion);
+            bool ignoreGameVersionRestriction = PluginGameVersionIgnoreState.IsEffective(
+                settings.IgnoreGameVersionRestriction,
+                settings.IgnoreGameVersionRestrictionVersion,
+                settings.IgnoreGameVersionRestrictionForMain,
+                gameVersion,
+                rawCatalog);
+            bool wasIgnoring = settings.IgnoreGameVersionRestriction;
+            if (wasIgnoring != ignoreGameVersionRestriction
+                || (!ignoreGameVersionRestriction && (settings.IgnoreGameVersionRestrictionVersion is not null || settings.IgnoreGameVersionRestrictionForMain)))
+            {
+                settings.IgnoreGameVersionRestriction = ignoreGameVersionRestriction;
+                if (!ignoreGameVersionRestriction)
+                {
+                    settings.IgnoreGameVersionRestrictionVersion = null;
+                    settings.IgnoreGameVersionRestrictionForMain = false;
+                }
+                PluginLocation.SaveSettings(settings);
+                if (wasIgnoring && !ignoreGameVersionRestriction)
+                {
+                    Log($"忽略游戏版本限制已自动退出：游戏版本={gameVersion}；主插件已适配={!rawCatalog.IsMainVersionMismatch}；仍有第三方未适配={rawCatalog.HasThirdPartyVersionMismatch}");
+                }
+            }
+            PluginLaunchPlan plan = PluginCatalog.BuildLaunchPlan(null, gameVersion, ignoreGameVersionRestriction);
+            if (!plan.Success)
+            {
+                var failed = new AbyssInjectionAttempt { Time = DateTimeOffset.Now, Success = false, Error = plan.Error };
+                WriteResult(failed);
+                await FinishAsync("failed", plan.Error ?? "插件预检失败。", failed);
                 return;
             }
             lock (_gate)
@@ -197,7 +222,7 @@ internal sealed class AbyssLaunchBroker
         try { _listener?.Stop(); } catch (Exception) { }
     }
 
-    private static string? LocateGameExecutable()
+    internal static string? LocateGameExecutable()
     {
         var candidates = new List<string>();
         try
@@ -344,6 +369,7 @@ internal sealed class AbyssLaunchBroker
                 ["message"] = _message,
                 ["armedAt"] = _armedAt == default ? null : _armedAt,
                 ["gameExecutable"] = _gameExecutable,
+                ["gameVersion"] = _gameExecutable is null ? null : PluginGameVersionGuard.ReadGameVersion(Path.GetDirectoryName(_gameExecutable)),
                 ["targetPid"] = _targetPid == 0 ? null : _targetPid,
                 ["result"] = _attempt,
             };

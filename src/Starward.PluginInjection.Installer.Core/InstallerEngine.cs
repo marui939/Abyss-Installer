@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -86,7 +87,8 @@ public sealed class InstallerEngine
         bool appMatches = _options.PluginsOnly || before.All(x => x.State == InstalledFileState.Match);
         bool needAppWork = !appMatches || (_options.ForceReinstall && !_options.PluginsOnly);
         PluginPlan pluginPlan = PlanPlugins(pluginDirectory, pluginManifest);
-        if (!needAppWork && pluginPlan.Files.Count == 0)
+        List<PluginConfigMigration> pluginMigrations = PlanPluginConfigMigrations(pluginDirectory, _pluginPayload, pluginPlan);
+        if (!needAppWork && pluginPlan.Files.Count == 0 && pluginMigrations.Count == 0)
         {
             Report(progress, InstallStage.Completed, 100, "插件注入功能和内置插件均已就位。");
             return new InstallResult
@@ -145,7 +147,7 @@ public sealed class InstallerEngine
             TryLog(log, $"开始安装：target={(target.Length == 0 ? "(仅共享插件)" : target)}; installedVersion={DisplayVersion(previousVersion)}; payloadVersion={manifest.ProductVersion}; files={manifest.Files.Count}; appCurrent={appMatches}");
             if (pluginDirectory is not null)
             {
-                TryLog(log, $"内置插件目标：{pluginDirectory}; 待安装插件={string.Join(",", pluginPlan.InstalledFolders)}; 保留原有={string.Join(",", pluginPlan.PreservedFolders)}; 待写入文件={pluginPlan.Files.Count}");
+                TryLog(log, $"内置插件目标：{pluginDirectory}; 待安装插件={string.Join(",", pluginPlan.InstalledFolders)}; 保留原有={string.Join(",", pluginPlan.PreservedFolders)}; 待写入文件={pluginPlan.Files.Count}; 待迁移配置={pluginMigrations.Count}");
             }
 
             stage = InstallStage.Extracting;
@@ -187,13 +189,18 @@ public sealed class InstallerEngine
                 backupDirectory = Path.Combine(workRoot, "backups", $"{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid().ToString("N")[..8]}");
                 BackupFiles(target, changed, backupDirectory, previousVersion, log, progress, cancellationToken);
             }
+            if (pluginMigrations.Count > 0 && backupDirectory is null)
+            {
+                backupDirectory = Path.Combine(workRoot, "backups", $"{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid().ToString("N")[..8]}");
+                Directory.CreateDirectory(backupDirectory);
+            }
             if (plan.Count > 0 && isRunning())
             {
                 throw new InstallerException(InstallFailureKind.StarwardRunning, "Starward 正在运行，请先完全退出 Starward 再安装。");
             }
 
             stage = InstallStage.Applying;
-            int totalOperations = plan.Count + pluginPlan.Files.Count;
+            int totalOperations = plan.Count + pluginPlan.Files.Count + pluginMigrations.Count;
             int completedOperations = 0;
             if (plan.Count > 0)
             {
@@ -202,6 +209,10 @@ public sealed class InstallerEngine
             if (pluginPlan.Files.Count > 0)
             {
                 completedOperations = ApplyPluginFiles(pluginDirectory!, pluginStaging, pluginPlan.Files, applied, log, progress, cancellationToken, totalOperations, completedOperations);
+            }
+            if (pluginMigrations.Count > 0)
+            {
+                completedOperations = ApplyPluginConfigMigrations(pluginDirectory!, pluginMigrations, backupDirectory!, applied, log, progress, cancellationToken, totalOperations, completedOperations);
             }
 
             stage = InstallStage.Verifying;
@@ -219,9 +230,13 @@ public sealed class InstallerEngine
             {
                 VerifyPluginFiles(pluginDirectory!, pluginPlan.Files);
             }
+            if (pluginMigrations.Count > 0)
+            {
+                VerifyPluginConfigMigrations(pluginDirectory!, pluginMigrations);
+            }
 
             Report(progress, InstallStage.Completed, 100, "插件注入功能和内置插件已安装完成。");
-            TryLog(log, $"安装成功：Starward 替换 {changed.Count} 个、新增 {added.Count} 个；插件写入 {pluginPlan.Files.Count} 个文件到 {pluginDirectory ?? "(未配置)"}；新装插件={string.Join(",", pluginPlan.InstalledFolders)}；保留插件={string.Join(",", pluginPlan.PreservedFolders)}；backup={backupDirectory ?? "(无需备份)"}；耗时 {stopwatch.Elapsed.TotalSeconds:F2}s");
+            TryLog(log, $"安装成功：Starward 替换 {changed.Count} 个、新增 {added.Count} 个；插件写入 {pluginPlan.Files.Count} 个文件到 {pluginDirectory ?? "(未配置)"}；迁移插件配置 {pluginMigrations.Count} 个；新装插件={string.Join(",", pluginPlan.InstalledFolders)}；保留插件={string.Join(",", pluginPlan.PreservedFolders)}；backup={backupDirectory ?? "(无需备份)"}；耗时 {stopwatch.Elapsed.TotalSeconds:F2}s");
             PruneBackups(workRoot, backupDirectory, log);
             return new InstallResult
             {
@@ -706,6 +721,319 @@ public sealed class InstallerEngine
         return new PluginPlan(files, installed, preserved);
     }
 
+    private static readonly HashSet<string> SupportRuleKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "GameVersion", "SupportedGameVersions", "GameVersions", "游戏版本", "支持游戏版本",
+    };
+
+    private static List<PluginConfigMigration> PlanPluginConfigMigrations(string? pluginDirectory, PayloadPackage? pluginPayload, PluginPlan plan)
+    {
+        var migrations = new List<PluginConfigMigration>();
+        if (pluginDirectory is null || pluginPayload is null || plan.PreservedFolders.Count == 0)
+        {
+            return migrations;
+        }
+        try
+        {
+            using ZipArchive archive = new(pluginPayload.OpenArchive(), ZipArchiveMode.Read, leaveOpen: false);
+            foreach (string folder in plan.PreservedFolders)
+            {
+                BundledPluginMetadata? bundled = ReadBundledPluginMetadata(archive, folder);
+                if (bundled is null)
+                {
+                    continue;
+                }
+                string relativePath = $"{folder}/config.ini";
+                string configPath = PayloadPath.ToFullPath(pluginDirectory, relativePath);
+                if (!File.Exists(configPath) || (File.GetAttributes(configPath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+                string? existingRule = PluginGameVersionGuard.ReadSupportRule(configPath);
+                string? ruleToInsert = string.IsNullOrWhiteSpace(existingRule) ? bundled.SupportRule : null;
+                if (!TryBuildMigratedPluginConfig(configPath, ruleToInsert, bundled.GeneralName, bundled.SectionNames, out byte[] content, out string sha256))
+                {
+                    continue;
+                }
+                string effectiveRule = existingRule ?? bundled.SupportRule ?? string.Empty;
+                migrations.Add(new PluginConfigMigration(folder, relativePath, content, sha256, effectiveRule));
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or SecurityException)
+        {
+            throw new InstallerException(InstallFailureKind.PluginInstallFailed, $"读取内置插件配置元数据失败：{ex.Message}", ex);
+        }
+        return migrations;
+    }
+
+    private static BundledPluginMetadata? ReadBundledPluginMetadata(ZipArchive archive, string folder)
+    {
+        string expected = $"{folder}/config.ini";
+        ZipArchiveEntry? entry = archive.Entries.FirstOrDefault(x => string.Equals(x.FullName.Replace('\\', '/'), expected, StringComparison.OrdinalIgnoreCase));
+        if (entry is null)
+        {
+            return null;
+        }
+        using StreamReader reader = new(entry.Open(), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        string? supportRule = null;
+        string? generalName = null;
+        var sectionNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string section = string.Empty;
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            string trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed[0] is ';' or '#')
+            {
+                continue;
+            }
+            if (trimmed[0] == '[' && trimmed[^1] == ']')
+            {
+                section = trimmed[1..^1].Trim();
+                continue;
+            }
+            if (section.Length == 0)
+            {
+                continue;
+            }
+            int equal = line.IndexOf('=');
+            if (equal <= 0)
+            {
+                continue;
+            }
+            string key = line[..equal].Trim();
+            string value = line[(equal + 1)..].Trim();
+            if (value.Length == 0)
+            {
+                continue;
+            }
+            if (key.Equals("Name", StringComparison.OrdinalIgnoreCase))
+            {
+                if (section.Equals("General", StringComparison.OrdinalIgnoreCase))
+                {
+                    generalName = value;
+                }
+                else
+                {
+                    sectionNames[section] = value;
+                }
+            }
+            else if (section.Equals("General", StringComparison.OrdinalIgnoreCase) && supportRule is null && SupportRuleKeys.Contains(key))
+            {
+                supportRule = value;
+            }
+        }
+        return new BundledPluginMetadata(supportRule, generalName, sectionNames);
+    }
+
+    private static bool TryBuildMigratedPluginConfig(
+        string configPath,
+        string? rule,
+        string? generalName,
+        IReadOnlyDictionary<string, string> bundledSectionNames,
+        out byte[] content,
+        out string sha256)
+    {
+        content = [];
+        sha256 = string.Empty;
+        try
+        {
+            byte[] original = File.ReadAllBytes(configPath);
+            bool hasBom = original.AsSpan().StartsWith(Encoding.UTF8.Preamble);
+            string text = new UTF8Encoding(false, true).GetString(original, hasBom ? 3 : 0, original.Length - (hasBom ? 3 : 0));
+            if (text.Length > 0 && text[0] == '\uFEFF')
+            {
+                text = text[1..];
+            }
+            string newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            List<string> lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n').ToList();
+            var sectionHeaders = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var sectionsWithName = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasRule = false;
+            string section = string.Empty;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string trimmed = lines[i].Trim();
+                if (trimmed.Length == 0 || trimmed[0] is ';' or '#')
+                {
+                    continue;
+                }
+                if (trimmed[0] == '[' && trimmed[^1] == ']')
+                {
+                    section = trimmed[1..^1].Trim();
+                    sectionHeaders.TryAdd(section, i);
+                    continue;
+                }
+                if (section.Length == 0)
+                {
+                    continue;
+                }
+                int equal = lines[i].IndexOf('=');
+                if (equal <= 0)
+                {
+                    continue;
+                }
+                string key = lines[i][..equal].Trim();
+                string value = lines[i][(equal + 1)..].Trim();
+                if (key.Equals("Name", StringComparison.OrdinalIgnoreCase))
+                {
+                    sectionsWithName.Add(section);
+                }
+                else if (section.Equals("General", StringComparison.OrdinalIgnoreCase) && value.Length > 0 && SupportRuleKeys.Contains(key))
+                {
+                    hasRule = true;
+                }
+            }
+
+            if (!sectionHeaders.TryGetValue("General", out int generalIndex))
+            {
+                return false;
+            }
+            var insertions = new Dictionary<int, List<string>>();
+            void AddInsertion(int index, string line)
+            {
+                if (!insertions.TryGetValue(index, out List<string>? additions))
+                {
+                    additions = [];
+                    insertions[index] = additions;
+                }
+                additions.Add(line);
+            }
+
+            if (!string.IsNullOrWhiteSpace(generalName) && !sectionsWithName.Contains("General"))
+            {
+                AddInsertion(generalIndex, $"Name = {generalName}");
+            }
+            if (!string.IsNullOrWhiteSpace(rule) && !hasRule)
+            {
+                AddInsertion(generalIndex, $"GameVersion = {rule}");
+            }
+            foreach ((string sectionName, string displayName) in bundledSectionNames)
+            {
+                if (!string.IsNullOrWhiteSpace(displayName)
+                    && sectionHeaders.TryGetValue(sectionName, out int headerIndex)
+                    && !sectionsWithName.Contains(sectionName))
+                {
+                    AddInsertion(headerIndex, $"Name = {displayName}");
+                }
+            }
+            if (insertions.Count == 0)
+            {
+                return false;
+            }
+            var output = new List<string>(lines.Count + insertions.Values.Sum(x => x.Count));
+            for (int i = 0; i < lines.Count; i++)
+            {
+                output.Add(lines[i]);
+                if (insertions.TryGetValue(i, out List<string>? additions))
+                {
+                    output.AddRange(additions);
+                }
+            }
+            string migrated = string.Join(newline, output);
+            content = new UTF8Encoding(hasBom).GetBytes(migrated);
+            sha256 = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException)
+        {
+            return false;
+        }
+    }
+
+    private int ApplyPluginConfigMigrations(
+        string pluginDirectory,
+        List<PluginConfigMigration> migrations,
+        string backupDirectory,
+        List<AppliedFile> applied,
+        StreamWriter? log,
+        IProgress<InstallProgress>? progress,
+        CancellationToken cancellationToken,
+        int totalOperations,
+        int completedOperations)
+    {
+        int done = 0;
+        string token = Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            foreach (PluginConfigMigration migration in migrations)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string destination = PayloadPath.ToFullPath(pluginDirectory, migration.RelativePath);
+                string? parent = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    InstallerPathSafety.EnsureNoReparsePoints(parent);
+                }
+                string originalHash = PayloadInspector.ComputeSha256(destination);
+                string backupPath = Path.Combine(backupDirectory, "plugin-configs", migration.FolderName, "config.ini");
+                string? backupParent = Path.GetDirectoryName(backupPath);
+                if (!string.IsNullOrEmpty(backupParent))
+                {
+                    Directory.CreateDirectory(backupParent);
+                }
+                File.Copy(destination, backupPath, overwrite: false);
+                if (!string.Equals(PayloadInspector.ComputeSha256(backupPath), originalHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException($"备份插件配置校验失败：{migration.RelativePath}");
+                }
+                string temporary = $"{destination}.starward-installer-{token}.tmp";
+                try
+                {
+                    using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        stream.Write(migration.Content);
+                        stream.Flush(true);
+                    }
+                    if (!string.Equals(PayloadInspector.ComputeSha256(temporary), migration.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InstallerException(InstallFailureKind.PluginInstallFailed, $"迁移后的插件配置校验失败：{migration.RelativePath}");
+                    }
+                    File.Move(temporary, destination, overwrite: true);
+                }
+                finally
+                {
+                    try
+                    {
+                        if (File.Exists(temporary))
+                        {
+                            File.Delete(temporary);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+                applied.Add(new AppliedFile(destination, backupPath, true, $"插件配置 {migration.RelativePath}", null, originalHash));
+                done++;
+                completedOperations++;
+                Report(progress, InstallStage.Applying, 51 + (int)(completedOperations * 41.0 / totalOperations), $"正在迁移旧插件配置（{done}/{migrations.Count}）…");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException)
+        {
+            throw new InstallerException(InstallFailureKind.PluginInstallFailed, $"迁移旧插件配置失败：{ex.Message}", ex);
+        }
+        TryLog(log, $"已迁移旧插件配置 {done} 个：{string.Join(",", migrations.Select(x => x.RelativePath))}");
+        return completedOperations;
+    }
+
+    private static void VerifyPluginConfigMigrations(string pluginDirectory, List<PluginConfigMigration> migrations)
+    {
+        foreach (PluginConfigMigration migration in migrations)
+        {
+            string fullPath = PayloadPath.ToFullPath(pluginDirectory, migration.RelativePath);
+            if (!File.Exists(fullPath) || !string.Equals(PayloadInspector.ComputeSha256(fullPath), migration.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InstallerException(InstallFailureKind.VerificationFailed, $"旧插件配置迁移校验失败：{migration.RelativePath}");
+            }
+            if (!string.Equals(PluginGameVersionGuard.ReadSupportRule(fullPath) ?? string.Empty, migration.Rule, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InstallerException(InstallFailureKind.VerificationFailed, $"旧插件配置迁移后无法读取版本规则：{migration.RelativePath}");
+            }
+        }
+    }
+
     private static void PruneBackups(string workRoot, string? currentBackup, StreamWriter? log)
     {
         try
@@ -820,4 +1148,8 @@ public sealed class InstallerEngine
     private sealed record PluginGroup(string FolderName, List<PayloadFileEntry> Files);
 
     private sealed record PluginPlan(List<PayloadFileEntry> Files, List<string> InstalledFolders, List<string> PreservedFolders);
+
+    private sealed record PluginConfigMigration(string FolderName, string RelativePath, byte[] Content, string Sha256, string Rule);
+
+    private sealed record BundledPluginMetadata(string? SupportRule, string? GeneralName, Dictionary<string, string> SectionNames);
 }

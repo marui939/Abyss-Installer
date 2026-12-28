@@ -103,15 +103,16 @@ public sealed class RealPayloadIntegrationTests
             throw new FileNotFoundException("真实插件集成测试所需的 plugins.zip / plugins.manifest.json 不存在，请先运行 installer\\build-installer.ps1。");
         }
         PayloadPackage plugins = PayloadPackage.FromFiles(pluginManifest, () => File.OpenRead(pluginZip));
-        Assert.Equal(10, plugins.Manifest.Files.Count);
+        Assert.Equal(12, plugins.Manifest.Files.Count);
         Assert.DoesNotContain(plugins.Manifest.Files, x => x.Path.EndsWith(".log", StringComparison.OrdinalIgnoreCase) || x.Path.EndsWith("uids.json", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(plugins.Manifest.Files, x => x.Path.EndsWith(".md", StringComparison.OrdinalIgnoreCase) || x.Path.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) || x.Path.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(5, plugins.Manifest.Files.Count(x => x.Path.EndsWith("/config.ini", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(6, plugins.Manifest.Files.Count(x => x.Path.EndsWith("/config.ini", StringComparison.OrdinalIgnoreCase)));
         Assert.Contains(plugins.Manifest.Files, x => x.Path == "FuFuPlugin/FufuLauncher.UnlockerIsland.dll");
         Assert.Contains(plugins.Manifest.Files, x => x.Path == "Autopickup/Autopickup.dll");
         Assert.Contains(plugins.Manifest.Files, x => x.Path == "Drop/Drop.dll.disabled");
         Assert.Contains(plugins.Manifest.Files, x => x.Path == "FPS/FPS.disabled");
         Assert.Contains(plugins.Manifest.Files, x => x.Path == "SkillCdDisplayPlugin/DisplayCD.dll");
+        Assert.Contains(plugins.Manifest.Files, x => x.Path == "YuanShen-UnlockerLite/YuanShen-UnlockerLite.dll");
 
         using var temp = new TempDirectory();
         using var appTemp = new TempDirectory();
@@ -130,8 +131,8 @@ public sealed class RealPayloadIntegrationTests
         InstallResult result = engine.Run();
 
         Assert.Equal(InstallOutcome.Installed, result.Outcome);
-        Assert.Equal(10, result.AddedPluginFiles);
-        Assert.Equal(["Autopickup", "Drop", "FPS", "FuFuPlugin", "SkillCdDisplayPlugin"], result.InstalledPlugins.OrderBy(x => x));
+        Assert.Equal(12, result.AddedPluginFiles);
+        Assert.Equal(["Autopickup", "Drop", "FPS", "FuFuPlugin", "SkillCdDisplayPlugin", "YuanShen-UnlockerLite"], result.InstalledPlugins.OrderBy(x => x));
         foreach (PayloadFileEntry file in plugins.Manifest.Files)
         {
             string installed = Path.Combine(pluginDirectory, file.Path.Replace('/', Path.DirectorySeparatorChar));
@@ -144,13 +145,21 @@ public sealed class RealPayloadIntegrationTests
             string text = File.ReadAllText(config);
             Assert.Contains("[General]", text);
             Assert.Contains("File = ", text);
-            Assert.DoesNotContain("\nName =", text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("\nName =", text, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("Description", text, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("Developer", text, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("help =", text, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("\n;", text);
             Assert.DoesNotContain("\r\n;", text);
         }
+        string lightweightConfig = File.ReadAllText(Path.Combine(pluginDirectory, "YuanShen-UnlockerLite", "config.ini"));
+        Assert.Contains("Name = FufuLauncher-Plugin", lightweightConfig);
+        Assert.Contains("Name = 帧率解锁", lightweightConfig);
+        Assert.Contains("Name = 目标帧率", lightweightConfig);
+        Assert.Contains("Name = 视场角解锁", lightweightConfig);
+        Assert.Contains("Name = 移除配队读条", lightweightConfig);
+        Assert.DoesNotContain("Name = 原神轻量版", lightweightConfig);
+        Assert.DoesNotContain("Name = YuanShen-UnlockerLite", lightweightConfig);
         Assert.False(File.Exists(Path.Combine(pluginDirectory, "FuFuPlugin", "heartbeat.log")));
         Assert.False(File.Exists(Path.Combine(pluginDirectory, "FuFuPlugin", "uids.json")));
         Assert.False(File.Exists(Path.Combine(pluginDirectory, "SkillCdDisplayPlugin", "DisplayCD.log")));

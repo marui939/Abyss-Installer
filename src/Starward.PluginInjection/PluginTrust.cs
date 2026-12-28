@@ -55,7 +55,16 @@ public static class PluginTrustDefaults
         new("FPS", "FPS.dll", "6561a5b862608f556d4a6497e084776273185eb6060476227c0dc2d451bff1ca"),
         new("FuFuPlugin", "FufuLauncher.UnlockerIsland.dll", "f9a92bb3d5d59a362077532f05625f0c41f737df37473eb843f8aaaf0d2f89db"),
         new("FuFuPlugin", "FufuLauncher.UnlockerIsland.dll", "455c459d07d35586f2552a0963e071d20dbc1ebd4adbe8ebf6fde9e08ccba671"),
+        new("YuanShen-UnlockerLite", "YuanShen-UnlockerLite.dll", "265dabd754fd5a64e55a811cfbc4ccbc9a1a7f78b23c642978a120f5bf88d05b"),
     ];
+
+    public static bool IsBuiltIn(string folderName, string dllFileName)
+    {
+        return (string.Equals(folderName, PluginCatalog.MainFolderName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(dllFileName, PluginCatalog.MainDllName, StringComparison.OrdinalIgnoreCase))
+            || (string.Equals(folderName, PluginCatalog.LightweightFolderName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(dllFileName, PluginCatalog.LightweightDllName, StringComparison.OrdinalIgnoreCase));
+    }
 
     public static bool Matches(string folderName, string dllFileName, string? sha256)
     {
@@ -225,6 +234,20 @@ public static class PluginTrust
                     : missing
                         ? $"插件“{label}”的当前版本未受信任，请重新运行深渊安装器或在插件设置中开启“信任此插件”。"
                         : $"插件“{label}”的 DLL 哈希与可信清单不一致，可能是未知版本或被替换。";
+        bool builtIn = PluginTrustDefaults.IsBuiltIn(folderName, dllFileName);
+        bool defaultMatch = PluginTrustDefaults.Matches(folderName, dllFileName, sha256);
+        if (builtIn && sealedError is null)
+        {
+            return new PluginTrustCheck(true) { Source = PluginTrustSource.SealedManifest, IsManifestTrusted = true };
+        }
+        if (builtIn && defaultMatch)
+        {
+            return new PluginTrustCheck(true) { Source = PluginTrustSource.DefaultTrusted, IsDefaultTrusted = true };
+        }
+        if (builtIn)
+        {
+            return new PluginTrustCheck(false, $"内置插件“{label}”的 DLL 哈希与内置信任名单不一致，可能是未知版本或被替换。");
+        }
         if (TryEvaluateRevoked(root, folderName, dllFileName, sha256, overrides))
         {
             return new PluginTrustCheck(false, $"插件“{label}”的信任已关闭，请在插件设置中重新开启“信任此插件”。");
@@ -233,7 +256,6 @@ public static class PluginTrust
         {
             return new PluginTrustCheck(true) { Source = PluginTrustSource.SealedManifest, IsManifestTrusted = true };
         }
-        bool defaultMatch = PluginTrustDefaults.Matches(folderName, dllFileName, sha256);
         if (defaultMatch)
         {
             return new PluginTrustCheck(true) { Source = PluginTrustSource.DefaultTrusted, IsDefaultTrusted = true };

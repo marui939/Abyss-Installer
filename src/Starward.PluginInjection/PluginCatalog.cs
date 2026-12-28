@@ -6,7 +6,22 @@ public static class PluginCatalog
 {
     public const string MainFolderName = "FuFuPlugin";
     public const string MainDllName = "FufuLauncher.UnlockerIsland.dll";
+    public const string LightweightFolderName = "YuanShen-UnlockerLite";
+    public const string LightweightDllName = "YuanShen-UnlockerLite.dll";
+    public const string LightweightDisplayName = "FufuLauncher-Plugin";
     public const string DisabledSuffix = ".disabled";
+
+    private static readonly IReadOnlyDictionary<string, string> LightweightOptionDisplayNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Fps"] = "帧率解锁",
+        ["TargetFps"] = "目标帧率",
+        ["FpsGetterClamp"] = "帧率读取钳制",
+        ["FpsBackgroundLimit"] = "后台限帧",
+        ["Fov"] = "视场角解锁",
+        ["TargetFov"] = "目标视场角",
+        ["FovRecover"] = "呼出鼠标时恢复视场角",
+        ["TeamProgress"] = "移除配队读条",
+    };
 
     public static string DefaultRootPath => PluginLocation.DefaultRootPath;
 
@@ -17,7 +32,7 @@ public static class PluginCatalog
             : Path.GetFullPath(configuredPath.Trim());
     }
 
-    public static PluginCatalogResult Scan(string? configuredPath, PluginTrustManifest? trustManifest = null, PluginTrustOverrideManifest? trustOverrides = null)
+    public static PluginCatalogResult Scan(string? configuredPath, PluginTrustManifest? trustManifest = null, PluginTrustOverrideManifest? trustOverrides = null, string? gameVersion = null, bool ignoreGameVersionRestriction = false)
     {
         trustOverrides ??= PluginTrustOverrideStore.LoadDefault();
         string root;
@@ -52,19 +67,20 @@ public static class PluginCatalog
                 plugin.TrustSource = trust.Source;
                 plugin.TrustError = trust.Error;
             }
+            plugin.GameVersionStatus = PluginGameVersionGuard.Evaluate(plugin.GameVersion, gameVersion, ignoreGameVersionRestriction);
             plugins.Add(plugin);
         }
         plugins = plugins.OrderByDescending(x => x.IsMain).ThenBy(x => x.DisplayName, StringComparer.CurrentCultureIgnoreCase).ToList();
         string? error = plugins.Count == 0 ? "插件目录中没有找到 config.ini。" : null;
-        return new PluginCatalogResult { RootPath = root, Error = error, Plugins = plugins };
+        return new PluginCatalogResult { RootPath = root, Error = error, Plugins = plugins, IgnoreGameVersionRestriction = ignoreGameVersionRestriction };
     }
 
-    public static PluginLaunchPlan BuildLaunchPlan(string? configuredPath)
+    public static PluginLaunchPlan BuildLaunchPlan(string? configuredPath, string? gameVersion = null, bool ignoreGameVersionRestriction = false)
     {
-        return BuildLaunchPlan(configuredPath, PluginTrust.Load(PluginTrust.DefaultManifestPath), requireTrust: true, PluginTrustOverrideStore.LoadDefault());
+        return BuildLaunchPlan(configuredPath, PluginTrust.Load(PluginTrust.DefaultManifestPath), requireTrust: true, PluginTrustOverrideStore.LoadDefault(), gameVersion, ignoreGameVersionRestriction);
     }
 
-    public static PluginLaunchPlan BuildLaunchPlan(string? configuredPath, PluginTrustManifest? trustManifest, bool requireTrust, PluginTrustOverrideManifest? trustOverrides = null)
+    public static PluginLaunchPlan BuildLaunchPlan(string? configuredPath, PluginTrustManifest? trustManifest, bool requireTrust, PluginTrustOverrideManifest? trustOverrides = null, string? gameVersion = null, bool ignoreGameVersionRestriction = false)
     {
         string root;
         try
@@ -79,25 +95,52 @@ public static class PluginCatalog
         {
             trustOverrides = PluginTrustOverrideStore.LoadDefault();
         }
-        PluginCatalogResult catalog = Scan(root, requireTrust ? trustManifest : null, trustOverrides);
+        PluginCatalogResult catalog = Scan(root, requireTrust ? trustManifest : null, trustOverrides, gameVersion, ignoreGameVersionRestriction);
         if (catalog.Error is not null)
         {
             return new PluginLaunchPlan { Error = catalog.Error };
         }
+
+        bool IsVersionBlocked(InstalledPlugin plugin) => !string.IsNullOrWhiteSpace(gameVersion) && PluginGameVersionGuard.Evaluate(plugin.GameVersion, gameVersion, ignoreGameVersionRestriction).IsBlocked;
+
         InstalledPlugin? main = catalog.MainPlugin;
+        bool usingLightweight = false;
         if (main is null)
         {
             return new PluginLaunchPlan { Error = $"缺少主插件 {MainFolderName}\\{MainDllName}。" };
         }
-        if (!main.IsEnabled)
+        if (IsVersionBlocked(main))
+        {
+            PluginGameVersionStatus mainStatus = PluginGameVersionGuard.Evaluate(main.GameVersion, gameVersion, ignoreGameVersionRestriction);
+            InstalledPlugin? light = catalog.LightweightPlugin;
+            if (light is null)
+            {
+                return new PluginLaunchPlan { Error = $"主插件不支持当前游戏版本：{mainStatus.BlockMessage} 未找到可用的轻量版插件 {LightweightFolderName}。" };
+            }
+            if (IsVersionBlocked(light))
+            {
+                return new PluginLaunchPlan { Error = $"轻量版插件也不支持当前游戏版本：{PluginGameVersionGuard.Evaluate(light.GameVersion, gameVersion, ignoreGameVersionRestriction).BlockMessage}" };
+            }
+            if (!light.IsEnabled)
+            {
+                return new PluginLaunchPlan { Error = $"主插件不支持当前游戏版本（{mainStatus.BlockMessage}）。轻量版插件未启用：{LightweightFolderName}。" };
+            }
+            if (!light.IsValid)
+            {
+                return new PluginLaunchPlan { Error = $"轻量版插件不可用：{light.Error}" };
+            }
+            main = light;
+            usingLightweight = true;
+        }
+        else if (!main.IsEnabled)
         {
             return new PluginLaunchPlan { Error = "主插件文件不存在，无法注入。" };
         }
-        if (!main.IsValid)
+        else if (!main.IsValid)
         {
             return new PluginLaunchPlan { Error = $"主插件不可用：{main.Error}" };
         }
-        foreach (InstalledPlugin plugin in catalog.Plugins.Where(x => x.IsEnabled))
+        foreach (InstalledPlugin plugin in catalog.Plugins.Where(x => x.IsEnabled && !IsVersionBlocked(x) && (usingLightweight || !x.IsLightweight)))
         {
             if (!plugin.IsValid || string.IsNullOrWhiteSpace(plugin.ActiveDllPath) || string.IsNullOrWhiteSpace(plugin.Sha256))
             {
@@ -110,7 +153,7 @@ public static class PluginCatalog
         }
         var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var enabled = new List<InstalledPlugin>();
-        foreach (InstalledPlugin plugin in catalog.Plugins.Where(x => x.IsEnabled).OrderByDescending(x => x.IsMain).ThenBy(x => x.FolderName, StringComparer.OrdinalIgnoreCase))
+        foreach (InstalledPlugin plugin in catalog.Plugins.Where(x => x.IsEnabled && !IsVersionBlocked(x) && (usingLightweight || !x.IsLightweight)).OrderByDescending(x => x.IsMain).ThenBy(x => x.FolderName, StringComparer.OrdinalIgnoreCase))
         {
             string moduleName = Path.GetFileName(plugin.ActiveDllPath!);
             if (!seenNames.Add(moduleName))
@@ -127,9 +170,38 @@ public static class PluginCatalog
         };
     }
 
+    /// <summary>
+    /// 返回当前游戏版本下被版本规则阻断的已启用插件。只做检测，不修改任何插件文件。
+    /// </summary>
+    public static IReadOnlyList<InstalledPlugin> GetGameVersionBlocked(string? configuredPath, string? gameVersion, bool ignoreGameVersionRestriction = false)
+    {
+        var blocked = new List<InstalledPlugin>();
+        if (string.IsNullOrWhiteSpace(gameVersion))
+        {
+            return blocked;
+        }
+        PluginCatalogResult catalog = Scan(configuredPath, gameVersion: gameVersion, ignoreGameVersionRestriction: ignoreGameVersionRestriction);
+        if (catalog.Error is not null)
+        {
+            return blocked;
+        }
+        foreach (InstalledPlugin plugin in catalog.Plugins.Where(x => x.IsEnabled))
+        {
+            if (PluginGameVersionGuard.Evaluate(plugin.GameVersion, gameVersion, ignoreGameVersionRestriction).IsBlocked)
+            {
+                blocked.Add(plugin);
+            }
+        }
+        return blocked;
+    }
+
     public static PluginOperationResult SetTrusted(string rootPath, InstalledPlugin plugin, bool trusted, string? overrideStorePath = null)
     {
         ArgumentNullException.ThrowIfNull(plugin);
+        if (plugin.IsMain || plugin.IsLightweight)
+        {
+            return new PluginOperationResult(false, "主插件和轻量版插件为内置插件，无需设置信任状态。");
+        }
         if (!plugin.IsValid || string.IsNullOrWhiteSpace(plugin.Sha256))
         {
             return new PluginOperationResult(false, "插件入口文件不可用，无法修改信任状态。");
@@ -196,6 +268,7 @@ public static class PluginCatalog
             string? activePath = null, disabledPath = null;
             string? sha256 = null;
             bool isMain = false;
+            bool isLightweight = false;
             bool isEnabled = false, isValid = false;
 
             if (string.IsNullOrWhiteSpace(declared))
@@ -218,6 +291,8 @@ public static class PluginCatalog
                 disabledPath = existingDisabled.FirstOrDefault() ?? disabledCandidates[0];
                 isMain = folderName.Equals(MainFolderName, StringComparison.OrdinalIgnoreCase)
                     && declared.Equals(MainDllName, StringComparison.OrdinalIgnoreCase);
+                isLightweight = folderName.Equals(LightweightFolderName, StringComparison.OrdinalIgnoreCase)
+                    && declared.Equals(LightweightDllName, StringComparison.OrdinalIgnoreCase);
                 bool hasActive = File.Exists(activePath);
                 isEnabled = hasActive;
                 string? entry = hasActive ? activePath : existingDisabled.FirstOrDefault();
@@ -244,25 +319,40 @@ public static class PluginCatalog
                 }
             }
 
+            string displayName = document.GetGeneral("Name")?.Trim() is { Length: > 0 } name ? name : folderName;
+            if (isMain || isLightweight)
+            {
+                displayName = LightweightDisplayName;
+            }
+            IReadOnlyList<PluginOption> options = document.Options;
+            if (isLightweight)
+            {
+                options = document.Options.Select(option =>
+                    option.DisplayName.Equals(option.Section, StringComparison.OrdinalIgnoreCase)
+                    && LightweightOptionDisplayNames.TryGetValue(option.Section, out string? localizedName)
+                        ? option with { DisplayName = localizedName }
+                        : option).ToList();
+            }
             return new InstalledPlugin
             {
                 FolderName = folderName,
-                DisplayName = document.GetGeneral("Name")?.Trim() is { Length: > 0 } name ? name : folderName,
+                DisplayName = displayName,
                 Description = document.GetGeneral("Description")?.Trim(),
                 Developer = document.GetGeneral("Developer")?.Trim(),
                 Version = document.GetGeneral("Version")?.Trim(),
-                GameVersion = document.GetGeneral("GameVersion")?.Trim(),
+                GameVersion = PluginGameVersionGuard.ReadSupportRule(document) ?? document.GetGeneral("GameVersion")?.Trim(),
                 DirectoryPath = directory,
                 ConfigPath = configPath,
                 DeclaredFileName = declared ?? string.Empty,
                 ActiveDllPath = activePath,
                 DisabledDllPath = disabledPath,
                 IsMain = isMain,
+                IsLightweight = isLightweight,
                 IsEnabled = isEnabled,
                 IsValid = isValid,
                 Sha256 = sha256,
                 Error = error,
-                Options = document.Options,
+                Options = options,
             };
         }
         catch (Exception ex)
@@ -270,7 +360,7 @@ public static class PluginCatalog
             return new InstalledPlugin
             {
                 FolderName = folderName,
-                DisplayName = folderName,
+                DisplayName = folderName.Equals(LightweightFolderName, StringComparison.OrdinalIgnoreCase) ? LightweightDisplayName : folderName,
                 DirectoryPath = directory,
                 ConfigPath = configPath,
                 DeclaredFileName = string.Empty,

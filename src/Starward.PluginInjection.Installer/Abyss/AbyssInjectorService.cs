@@ -261,6 +261,31 @@ internal sealed class AbyssInjectorService
                     }
                     Log($"注入总开关：{latest.Enabled}");
                 }
+                if (doc.RootElement.TryGetProperty("ignoreGameVersionRestriction", out JsonElement ignoreElement) && ignoreElement.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    AbyssLauncherSettings latest = ReloadSettings();
+                    bool ignore = ignoreElement.GetBoolean();
+                    latest.IgnoreGameVersionRestriction = ignore;
+                    if (ignore)
+                    {
+                        string? gameExecutable = AbyssLaunchBroker.LocateGameExecutable();
+                        string gameVersion = PluginGameVersionGuard.ReadGameVersion(gameExecutable is null ? null : Path.GetDirectoryName(gameExecutable));
+                        PluginCatalogResult rawCatalog = PluginCatalog.Scan(null, PluginTrust.Load(PluginTrust.DefaultManifestPath), gameVersion: gameVersion);
+                        latest.IgnoreGameVersionRestrictionVersion = gameVersion;
+                        latest.IgnoreGameVersionRestrictionForMain = rawCatalog.IsMainVersionMismatch;
+                    }
+                    else
+                    {
+                        latest.IgnoreGameVersionRestrictionVersion = null;
+                        latest.IgnoreGameVersionRestrictionForMain = false;
+                    }
+                    PluginLocation.SaveSettings(latest);
+                    lock (_gate)
+                    {
+                        _settings = latest;
+                    }
+                    Log($"忽略游戏版本限制：{latest.IgnoreGameVersionRestriction}；版本={latest.IgnoreGameVersionRestrictionVersion}；主插件不兼容={latest.IgnoreGameVersionRestrictionForMain}");
+                }
                 return BuildStatus();
             }
             if (method == "POST" && path == "/api/plugins/trust")
@@ -386,9 +411,44 @@ internal sealed class AbyssInjectorService
 
     private Dictionary<string, object?> BuildStatus()
     {
-        bool enabled = ReloadSettings().Enabled;
+        AbyssLauncherSettings settings = ReloadSettings();
+        bool enabled = settings.Enabled;
         AbyssInjectionAttempt? last = ReadLastInjection();
-        PluginCatalogResult catalog = PluginCatalog.Scan(null, PluginTrust.Load(PluginTrust.DefaultManifestPath));
+        string? gameExecutable = AbyssLaunchBroker.LocateGameExecutable();
+        string gameVersion = PluginGameVersionGuard.ReadGameVersion(gameExecutable is null ? null : Path.GetDirectoryName(gameExecutable));
+        PluginTrustManifest? trustManifest = PluginTrust.Load(PluginTrust.DefaultManifestPath);
+        PluginCatalogResult rawCatalog = PluginCatalog.Scan(null, trustManifest, gameVersion: gameVersion, ignoreGameVersionRestriction: false);
+        bool ignoreGameVersionRestriction = PluginGameVersionIgnoreState.IsEffective(
+            settings.IgnoreGameVersionRestriction,
+            settings.IgnoreGameVersionRestrictionVersion,
+            settings.IgnoreGameVersionRestrictionForMain,
+            gameVersion,
+            rawCatalog);
+        bool wasIgnoring = settings.IgnoreGameVersionRestriction;
+        if (wasIgnoring != ignoreGameVersionRestriction
+            || (!ignoreGameVersionRestriction && (settings.IgnoreGameVersionRestrictionVersion is not null || settings.IgnoreGameVersionRestrictionForMain)))
+        {
+            settings.IgnoreGameVersionRestriction = ignoreGameVersionRestriction;
+            if (!ignoreGameVersionRestriction)
+            {
+                settings.IgnoreGameVersionRestrictionVersion = null;
+                settings.IgnoreGameVersionRestrictionForMain = false;
+            }
+            PluginLocation.SaveSettings(settings);
+            lock (_gate)
+            {
+                _settings = settings;
+            }
+            if (wasIgnoring && !ignoreGameVersionRestriction)
+            {
+                Log($"忽略游戏版本限制已自动退出：游戏版本={gameVersion}；主插件已适配={!rawCatalog.IsMainVersionMismatch}；仍有第三方未适配={rawCatalog.HasThirdPartyVersionMismatch}");
+            }
+        }
+        PluginCatalogResult catalog = ignoreGameVersionRestriction
+            ? PluginCatalog.Scan(null, trustManifest, gameVersion: gameVersion, ignoreGameVersionRestriction: true)
+            : rawCatalog;
+        PluginLaunchPlan launchPlan = PluginCatalog.BuildLaunchPlan(null, gameVersion, ignoreGameVersionRestriction);
+        bool usable = launchPlan.Success;
         var status = new Dictionary<string, object?>
         {
             ["ok"] = true,
@@ -397,13 +457,25 @@ internal sealed class AbyssInjectorService
             ["version"] = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.1.7.0",
             ["pid"] = Environment.ProcessId,
             ["enabled"] = enabled,
+            ["ignoreGameVersionRestriction"] = settings.IgnoreGameVersionRestriction,
+            ["gameVersion"] = gameVersion,
             ["attemptCount"] = last is null ? 0 : 1,
             ["lastInjection"] = last,
             ["trustManifestAvailable"] = PluginTrust.Load(PluginTrust.DefaultManifestPath) is not null,
             ["userTrustOverridesAvailable"] = PluginTrustOverrideStore.LoadDefault() is not null,
             ["pluginsRoot"] = catalog.RootPath,
             ["catalogError"] = catalog.Error,
-            ["usable"] = catalog.IsUsable,
+            ["usable"] = usable,
+            ["isVersionUpdateMode"] = catalog.IsVersionUpdateMode,
+            ["hasThirdPartyVersionMismatch"] = rawCatalog.HasThirdPartyVersionMismatch,
+            ["showGameVersionUpdateNotice"] = rawCatalog.IsMainVersionMismatch && !ignoreGameVersionRestriction,
+            ["showIgnoreGameVersionRestriction"] = catalog.ShowIgnoreGameVersionRestriction,
+            ["showLightweightPlugin"] = catalog.ShowLightweightPlugin,
+            ["showThirdPartyPlugins"] = catalog.ShowThirdPartyPlugins,
+            ["gameVersionBlocked"] = catalog.IsMainBlockedByGameVersion && !usable,
+            ["gameVersionBlockMessage"] = catalog.IsMainBlockedByGameVersion && !usable ? (launchPlan.Error ?? catalog.MainPlugin?.GameVersionStatus?.BlockMessage) : catalog.MainPlugin?.GameVersionStatus?.BlockMessage,
+            ["gameVersionFallback"] = catalog.IsMainBlockedByGameVersion && usable ? (catalog.LightweightPlugin?.DisplayName ?? PluginCatalog.LightweightDisplayName) : null,
+            ["launchPlanError"] = launchPlan.Error,
             ["plugins"] = catalog.Plugins.Select(p => new Dictionary<string, object?>
             {
                 ["folderName"] = p.FolderName,
@@ -412,7 +484,10 @@ internal sealed class AbyssInjectorService
                 ["developer"] = p.Developer,
                 ["version"] = p.Version,
                 ["gameVersion"] = p.GameVersion,
+                ["gameVersionBlocked"] = p.GameVersionStatus?.IsBlocked == true,
+                ["gameVersionBlockMessage"] = p.GameVersionStatus?.BlockMessage,
                 ["isMain"] = p.IsMain,
+                ["isLightweight"] = p.IsLightweight,
                 ["isEnabled"] = p.IsEnabled,
                 ["isValid"] = p.IsValid,
                 ["isTrusted"] = p.IsTrusted,

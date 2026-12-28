@@ -15,9 +15,9 @@ if destination.exists():
     shutil.rmtree(destination)
 destination.mkdir(parents=True)
 
-REMOVE_KEYS = {"name", "description", "developer", "author", "version", "gameversion", "help", "copyright", "email", "website", "url"}
-ALLOWED_GENERAL_KEYS = {"file"}
-ALLOWED_OPTION_KEYS = {"type", "value", "presetnames1", "presetnames2", "presetnames3", "whitenames"}
+REMOVE_KEYS = {"description", "developer", "author", "version", "help", "copyright", "email", "website", "url"}
+ALLOWED_GENERAL_KEYS = {"name", "file", "gameversion", "supportedgameversions", "gameversions", "游戏版本", "支持游戏版本"}
+ALLOWED_OPTION_KEYS = {"name", "type", "value", "presetnames1", "presetnames2", "presetnames3", "whitenames"}
 KEEP_EXTENSIONS = {".dll", ".disabled", ".exe", ".dat", ".bin", ".gif", ".png", ".jpg", ".json", ".ini"}
 removed_files = []
 removed_keys = 0
@@ -54,10 +54,11 @@ for plugin_dir in sorted(p for p in source.iterdir() if p.is_dir()):
                     continue
                 key_lower = key.lower()
                 if section.lower() == "general":
-                    if key_lower != "file":
+                    if key_lower not in ALLOWED_GENERAL_KEYS:
                         removed_keys += 1
                         continue
-                    has_file = True
+                    if key_lower == "file":
+                        has_file = True
                 elif key_lower not in ALLOWED_OPTION_KEYS:
                     removed_keys += 1
                     continue

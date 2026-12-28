@@ -1,3 +1,4 @@
+using System.Text;
 using Starward.PluginInjection.Installer;
 
 namespace Starward.PluginInjection.Installer.Tests;
@@ -70,6 +71,76 @@ public sealed class PluginBundleInstallTests
         Assert.Equal("bundled-autopickup-dll", File.ReadAllText(Path.Combine(pluginDirectory, "Autopickup", "Autopickup.dll")));
         Assert.True(File.Exists(Path.Combine(pluginDirectory, "Drop", "Drop.dll.disabled")));
         Assert.True(File.Exists(Path.Combine(pluginDirectory, "FPS", "FPS.disabled")));
+    }
+
+    [Fact]
+    public void ExistingLegacyPluginConfig_GetsGameVersionRuleMigrated_AndPreservesUserOptions()
+    {
+        using var temp = new TempDirectory();
+        using var pluginTemp = new TempDirectory();
+        TestPayload app = TestData.CreatePayload(temp);
+        TestPayload plugins = TestData.CreatePayload(pluginTemp, new Dictionary<string, byte[]>
+        {
+            ["FuFuPlugin/config.ini"] = Encoding.UTF8.GetBytes("[General]\r\nName = FufuLauncher-Plugin\r\nFile = FufuLauncher.UnlockerIsland.dll\r\nGameVersion = 7.3\r\n\r\n[FpsUnlock]\r\nName = 解锁帧率限制\r\nType = bool\r\nValue = 1\r\n"),
+            ["FuFuPlugin/FufuLauncher.UnlockerIsland.dll"] = Encoding.UTF8.GetBytes("bundled-main-dll"),
+        });
+        string target = TestData.CreateBaselineTarget(temp);
+        string workRoot = temp.Combine("work");
+        TestData.CreateEngine(app, target, workRoot).Run();
+        string pluginDirectory = temp.Combine("Documents", "Starward", "Plugins");
+        string mainDirectory = Path.Combine(pluginDirectory, "FuFuPlugin");
+        Directory.CreateDirectory(mainDirectory);
+        string configPath = Path.Combine(mainDirectory, "config.ini");
+        File.WriteAllText(configPath, "\uFEFF[General]\r\nName = 我的自定义主插件\r\nFile = FufuLauncher.UnlockerIsland.dll\r\n\r\n[FpsUnlock]\r\nName = 解锁帧率限制\r\nType = bool\r\nValue = 1\r\n", new UTF8Encoding(true));
+        File.WriteAllText(Path.Combine(mainDirectory, "FufuLauncher.UnlockerIsland.dll"), "user-existing-main-dll");
+
+        InstallResult result = TestData.CreateEngine(app, target, workRoot, plugins: plugins, pluginDirectory: pluginDirectory).Run();
+
+        Assert.Equal(InstallOutcome.Installed, result.Outcome);
+        Assert.Equal(["FuFuPlugin"], result.PreservedPlugins);
+        Assert.Equal(0, result.AddedPluginFiles);
+        string migrated = File.ReadAllText(configPath);
+        Assert.Contains("GameVersion = 7.3", migrated);
+        Assert.Contains("Name = 我的自定义主插件", migrated);
+        Assert.DoesNotContain("Name = FufuLauncher-Plugin", migrated);
+        Assert.Contains("Value = 1", migrated);
+        Assert.Equal("user-existing-main-dll", File.ReadAllText(Path.Combine(mainDirectory, "FufuLauncher.UnlockerIsland.dll")));
+        Assert.Equal(InstallOutcome.AlreadyInstalled, TestData.CreateEngine(app, target, workRoot, plugins: plugins, pluginDirectory: pluginDirectory).Run().Outcome);
+    }
+
+    [Fact]
+    public void ExistingLegacySanitizedPluginConfig_GetsMissingChineseNamesAndRule_PreservingValues()
+    {
+        using var temp = new TempDirectory();
+        using var pluginTemp = new TempDirectory();
+        TestPayload app = TestData.CreatePayload(temp);
+        TestPayload plugins = TestData.CreatePayload(pluginTemp, new Dictionary<string, byte[]>
+        {
+            ["FuFuPlugin/config.ini"] = Encoding.UTF8.GetBytes("[General]\r\nName = FufuLauncher-Plugin\r\nFile = FufuLauncher.UnlockerIsland.dll\r\nGameVersion = 7.3\r\n\r\n[FpsUnlock]\r\nName = 解锁帧率限制\r\nType = bool\r\nValue = 1\r\n\r\n[TargetFps]\r\nName = 目标帧率\r\nType = int\r\nValue = 1000\r\n"),
+            ["FuFuPlugin/FufuLauncher.UnlockerIsland.dll"] = Encoding.UTF8.GetBytes("bundled-main-dll"),
+        });
+        string target = TestData.CreateBaselineTarget(temp);
+        string workRoot = temp.Combine("work");
+        TestData.CreateEngine(app, target, workRoot).Run();
+        string pluginDirectory = temp.Combine("Documents", "Starward", "Plugins");
+        string mainDirectory = Path.Combine(pluginDirectory, "FuFuPlugin");
+        Directory.CreateDirectory(mainDirectory);
+        string configPath = Path.Combine(mainDirectory, "config.ini");
+        File.WriteAllText(configPath, "\uFEFF[General]\r\nFile = FufuLauncher.UnlockerIsland.dll\r\n\r\n[FpsUnlock]\r\nType = bool\r\nValue = 0\r\n\r\n[TargetFps]\r\nType = int\r\nValue = 120\r\n", new UTF8Encoding(true));
+        File.WriteAllText(Path.Combine(mainDirectory, "FufuLauncher.UnlockerIsland.dll"), "user-existing-main-dll");
+
+        InstallResult result = TestData.CreateEngine(app, target, workRoot, plugins: plugins, pluginDirectory: pluginDirectory).Run();
+
+        Assert.Equal(InstallOutcome.Installed, result.Outcome);
+        Assert.Equal(["FuFuPlugin"], result.PreservedPlugins);
+        string migrated = File.ReadAllText(configPath);
+        Assert.Contains("Name = FufuLauncher-Plugin", migrated);
+        Assert.Contains("GameVersion = 7.3", migrated);
+        Assert.Contains("[FpsUnlock]\r\nName = 解锁帧率限制\r\nType = bool\r\nValue = 0", migrated);
+        Assert.Contains("[TargetFps]\r\nName = 目标帧率\r\nType = int\r\nValue = 120", migrated);
+        Assert.Equal(3, migrated.Split("Name = ").Length - 1);
+        Assert.Equal("user-existing-main-dll", File.ReadAllText(Path.Combine(mainDirectory, "FufuLauncher.UnlockerIsland.dll")));
+        Assert.Equal(InstallOutcome.AlreadyInstalled, TestData.CreateEngine(app, target, workRoot, plugins: plugins, pluginDirectory: pluginDirectory).Run().Outcome);
     }
 
     [Fact]

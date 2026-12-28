@@ -22,12 +22,14 @@ public sealed class InstalledPlugin
     public string? Developer { get; init; }
     public string? Version { get; init; }
     public string? GameVersion { get; init; }
+    public PluginGameVersionStatus? GameVersionStatus { get; set; }
     public string DirectoryPath { get; init; } = string.Empty;
     public string ConfigPath { get; init; } = string.Empty;
     public string DeclaredFileName { get; init; } = string.Empty;
     public string? ActiveDllPath { get; init; }
     public string? DisabledDllPath { get; init; }
     public bool IsMain { get; init; }
+    public bool IsLightweight { get; init; }
     public bool IsEnabled { get; init; }
     public bool IsValid { get; init; }
     public bool IsTrusted { get; set; }
@@ -35,7 +37,7 @@ public sealed class InstalledPlugin
     public bool IsUserTrusted { get; set; }
     public bool IsDefaultTrusted { get; set; }
     public PluginTrustSource TrustSource { get; set; }
-    public bool CanToggleTrust => IsValid;
+    public bool CanToggleTrust => IsValid && !IsMain && !IsLightweight;
     public string? Sha256 { get; init; }
     public string? Error { get; init; }
     public string? TrustError { get; set; }
@@ -49,9 +51,44 @@ public sealed class PluginCatalogResult
     public required string RootPath { get; init; }
     public string? Error { get; init; }
     public IReadOnlyList<InstalledPlugin> Plugins { get; init; } = [];
+    public bool IgnoreGameVersionRestriction { get; init; }
 
     public InstalledPlugin? MainPlugin => Plugins.FirstOrDefault(x => x.IsMain);
-    public bool IsUsable => Error is null && MainPlugin is { IsEnabled: true, IsValid: true };
+    public InstalledPlugin? LightweightPlugin => Plugins.FirstOrDefault(x => x.IsLightweight);
+    public bool IsMainVersionMismatch => MainPlugin?.GameVersionStatus?.IsVersionMismatch == true;
+    public bool HasThirdPartyVersionMismatch => Plugins.Any(x => !x.IsMain && !x.IsLightweight && x.GameVersionStatus?.IsVersionMismatch == true);
+    public bool IsVersionUpdateMode => IsMainVersionMismatch;
+    public bool ShowIgnoreGameVersionRestriction => IsMainVersionMismatch || HasThirdPartyVersionMismatch;
+    public bool ShowLightweightPlugin => IsMainVersionMismatch;
+    public bool ShowThirdPartyPlugins => !IsMainVersionMismatch || IgnoreGameVersionRestriction;
+    public bool IsMainBlockedByGameVersion => MainPlugin?.GameVersionStatus?.IsBlocked == true;
+    public bool IsLightweightUsable => LightweightPlugin is { IsEnabled: true, IsValid: true } && LightweightPlugin.GameVersionStatus?.IsBlocked != true;
+    public bool IsUsable => Error is null && ((MainPlugin is { IsEnabled: true, IsValid: true } && !IsMainBlockedByGameVersion) || (IsMainBlockedByGameVersion && IsLightweightUsable));
+}
+
+public static class PluginGameVersionIgnoreState
+{
+    public static bool IsEffective(bool requested, string? requestedGameVersion, bool requestedForMain, string? gameVersion, PluginCatalogResult rawCatalog)
+    {
+        if (!requested || rawCatalog.Error is not null)
+        {
+            return false;
+        }
+        string current = gameVersion?.Trim() ?? string.Empty;
+        if (current.Length == 0 || !string.Equals(requestedGameVersion?.Trim(), current, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (!rawCatalog.ShowIgnoreGameVersionRestriction)
+        {
+            return false;
+        }
+        if (requestedForMain && !rawCatalog.IsMainVersionMismatch)
+        {
+            return false;
+        }
+        return true;
+    }
 }
 
 public sealed class PluginLaunchPlan

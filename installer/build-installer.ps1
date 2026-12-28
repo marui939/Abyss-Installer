@@ -238,6 +238,10 @@ Write-Host '    净化内置插件副本：移除说明文档、注释、作者/
 if ($LASTEXITCODE -ne 0) {
     throw '内置插件净化失败。'
 }
+$mainPluginConfigPath = Join-Path $pluginSanitized 'FuFuPlugin\config.ini'
+if (-not (Test-Path -LiteralPath $mainPluginConfigPath -PathType Leaf) -or -not (Select-String -LiteralPath $mainPluginConfigPath -Pattern '^\s*GameVersion\s*=' -Quiet)) {
+    throw '内置主插件 config.ini 缺少 GameVersion 支持规则，游戏版本校验不会生效。'
+}
 $pluginBinaries = @(Get-ChildItem -LiteralPath $pluginSanitized -Recurse -File | Where-Object { $_.Extension -in '.dll', '.exe', '.disabled' })
 if ($pluginBinaries.Count -gt 0) {
     $pluginBinaryPaths = @($pluginBinaries | ForEach-Object FullName)

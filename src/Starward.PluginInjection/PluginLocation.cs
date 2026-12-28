@@ -6,6 +6,12 @@ public sealed class AbyssLauncherSettings
 {
     public bool Enabled { get; set; } = true;
 
+    public bool IgnoreGameVersionRestriction { get; set; }
+
+    public string? IgnoreGameVersionRestrictionVersion { get; set; }
+
+    public bool IgnoreGameVersionRestrictionForMain { get; set; }
+
     public string? PluginDirectory { get; set; }
 
     public bool HideFolder { get; set; }
